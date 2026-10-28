@@ -122,6 +122,31 @@ Main app:
 - Do not require user to install drivers manually during setup.
 - If required runtime is missing, log clear reason and use CPU.
 
+## AMD Radeon GPU Spike (2026-10-28)
+
+Result: not shipped. AMD laptops stay on the CPU model.
+
+Machine: Ryzen 5 PRO 8540U with Radeon 740M (RDNA3 integrated GPU, 4 compute units, 512 MB dedicated memory), Python 3.13.
+
+Options ruled out before testing:
+
+- OpenVINO GPU is Intel-only. CTranslate2 has no AMD GPU support on Windows.
+- whisper.cpp Vulkan: the `pywhispercpp` PyPI wheels are CPU-only, and whisper.cpp releases ship no Windows Vulkan binary. Both would break the hash-locked, binary-only wheel rule.
+- `onnxruntime-genai`: only unofficial Whisper models are available.
+
+Tested: `onnxruntime-directml==1.24.4` with `onnx-community/whisper-large-v3-turbo` (rev `360ebcde`), using a custom greedy decoder.
+
+| Run | Result |
+| --- | --- |
+| turbo encoder fp16 / q4f16 on DirectML (graph optimizations all, basic and none) | GPU hang (`887A0006`) on the first run. The process loses the device |
+| whisper-tiny encoder fp16 on DirectML | 0.11 s per 30 s window, so DirectML itself works |
+| whisper-small encoder fp16 on DirectML | 0.72 s per 30 s window |
+| CPU baseline: distil-large-v3.5 int8, 8 s chunks, 240 s of LibriVox speech | 5.6 s per chunk, RTF 0.71 |
+
+Extrapolating from small to the large-v3-sized encoder (about 7x the parameters) gives roughly 5 s of GPU time per chunk for the encoder alone, before decoding. That is no faster than the CPU, well short of the 1.5x gate, and the model hangs the GPU anyway. Whisper-small would fit, but it is much less accurate than the current CPU model.
+
+Revisit if: a DirectML/WinML runtime runs the turbo encoder without hanging, the target AMD laptops have bigger GPUs (Radeon 780M/890M, 12-16 compute units), or an official hash-lockable Vulkan whisper.cpp wheel appears.
+
 ## Sources
 
 - OpenVINO NPU device support: https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/npu-device.html
