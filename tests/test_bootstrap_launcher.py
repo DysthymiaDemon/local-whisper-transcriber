@@ -497,6 +497,7 @@ class InstallerNetworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             local_package_dir(root).mkdir(parents=True)
+            bootstrap_launcher_module.write_package_python_marker(root)
             crashed = subprocess.CompletedProcess([], 2, stdout="", stderr="Traceback")
             with patch.object(bootstrap_launcher_module.subprocess, "run", return_value=crashed):
                 missing = missing_runtime_imports(root, {"json": "json", "os": "os"})
@@ -931,6 +932,70 @@ class BootstrapLauncherTests(unittest.TestCase):
 
             self.assertEqual(missing_runtime_imports(root, {"json": "json"}), ["json"])
 
+    def test_missing_runtime_imports_rejects_packages_from_another_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (local_package_dir(root) / "json_stub").mkdir(parents=True)
+            marker = bootstrap_launcher_module.local_runtime_dir(root) / bootstrap_launcher_module.PACKAGE_PYTHON_FILE
+            marker.write_text("cpython-312-64bit\n", encoding="utf-8")
+
+            with patch.object(bootstrap_launcher_module.subprocess, "run") as probe:
+                missing = missing_runtime_imports(root, {"json": "json"})
+
+        self.assertEqual(missing, ["json"])
+        probe.assert_not_called()
+
+    def test_run_pip_install_replaces_packages_from_another_python_and_records_current(self):
+        from bootstrap_launcher import run_pip_install
+
+        with tempfile.TemporaryDirectory() as runtime_tmp, tempfile.TemporaryDirectory() as package_tmp:
+            root = Path(runtime_tmp)
+            package_root = Path(package_tmp)
+            (package_root / "resources").mkdir()
+            (package_root / "resources" / "requirements.txt").write_text("example-package==1.0\n", encoding="utf-8")
+            stale = local_package_dir(root) / "numpy" / "_core.cp312-win_amd64.pyd"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"old")
+
+            class FakeProcess:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(["Successfully installed example-package-1.0\n"])
+
+                def wait(self):
+                    return 0
+
+            events = []
+            with patch("bootstrap_launcher.subprocess.Popen", FakeProcess):
+                result = run_pip_install(root, events.append, package_root)
+
+            self.assertEqual(result.code, 0)
+            self.assertFalse(stale.exists())
+            self.assertTrue(local_package_dir(root).is_dir())
+            self.assertTrue(bootstrap_launcher_module.package_python_matches(root))
+            self.assertIn("Clean install", [event.phase for event in events])
+
+    def test_failed_pip_install_does_not_record_python(self):
+        from bootstrap_launcher import run_pip_install
+
+        with tempfile.TemporaryDirectory() as runtime_tmp, tempfile.TemporaryDirectory() as package_tmp:
+            root = Path(runtime_tmp)
+            package_root = Path(package_tmp)
+            (package_root / "resources").mkdir()
+            (package_root / "resources" / "requirements.txt").write_text("example-package==1.0\n", encoding="utf-8")
+
+            class FakeProcess:
+                def __init__(self, cmd, **kwargs):
+                    self.stdout = iter(["ERROR: no matching distribution\n"])
+
+                def wait(self):
+                    return 1
+
+            with patch("bootstrap_launcher.subprocess.Popen", FakeProcess):
+                result = run_pip_install(root, lambda event: None, package_root)
+
+            self.assertEqual(result.code, 1)
+            self.assertFalse(bootstrap_launcher_module.package_python_matches(root))
+
     def test_missing_runtime_imports_reports_outdated_intel_openvino_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -939,6 +1004,7 @@ class BootstrapLauncherTests(unittest.TestCase):
             (package_dir / "openvino" / "__init__.py").write_text("", encoding="utf-8")
             (package_dir / "openvino_genai.py").write_text("", encoding="utf-8")
             (package_dir / "openvino_tokenizers.py").write_text("", encoding="utf-8")
+            bootstrap_launcher_module.write_package_python_marker(root)
             for distribution in ("openvino", "openvino-genai", "openvino-tokenizers"):
                 metadata_dir = distribution.replace("-", "_")
                 metadata = package_dir / f"{metadata_dir}-2025.4.0.dist-info" / "METADATA"
@@ -976,6 +1042,7 @@ class BootstrapLauncherTests(unittest.TestCase):
             (package_dir / "openvino" / "__init__.py").write_text("", encoding="utf-8")
             (package_dir / "openvino_genai.py").write_text("", encoding="utf-8")
             (package_dir / "openvino_tokenizers.py").write_text("", encoding="utf-8")
+            bootstrap_launcher_module.write_package_python_marker(root)
             versions = {
                 "openvino": "2026.1.0",
                 "openvino-genai": "2026.2.0",
@@ -2191,6 +2258,7 @@ class BootstrapLauncherTests(unittest.TestCase):
             self.assertTrue(needs_setup(root, {"json": "json"}))
             (root / SETUP_MARKER).write_text("complete\n", encoding="utf-8")
             local_package_dir(root).mkdir(parents=True)
+            bootstrap_launcher_module.write_package_python_marker(root)
             write_fake_faster_whisper(root / "models" / "faster-whisper")
 
             self.assertFalse(needs_setup(root, {"json": "json"}))

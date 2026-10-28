@@ -11,7 +11,7 @@ It is built for managed corporate Windows 11 laptops:
 
 ## Quick start
 
-You need Python 3.12 (64-bit). On a managed laptop, install it from the company software portal.
+You need Python 3.13 (64-bit). On a managed laptop, install it from the company software portal.
 
 1. Copy `Open Offline Meeting Transcriber.pyw` to a folder of your choice. If you received the file from someone else rather than from this repository, check it first (see [Checking the launcher](#checking-the-launcher)).
 2. Double-click it. It creates an `OfflineMeetingTranscriber` folder next to itself.
@@ -139,7 +139,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `5e4ae9874180454a7749c10763bb6d83484d935c6101dfceeefc601d83b7c3a7`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `5e9b5247280030d8a36ae29f90b7f17b704f956a6daaf90f00663bc2cf289a63`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -181,7 +181,7 @@ A PyInstaller build bundles Python and the packages into one folder. See [docs/P
 Run from source:
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r .\resources\requirements.txt
 python .\app\meeting_transcriber_gui.py
@@ -200,23 +200,23 @@ Source layout:
 The `.pyw` launcher embeds `app/` and `resources/`. After changing anything there, regenerate it and commit it. This also updates the checksum in this README:
 
 ```powershell
-py -3.12 packaging\build_standalone_pyw.py
+py -3.13 packaging\build_standalone_pyw.py
 ```
 
-After changing `resources\requirements.txt` or `resources\requirements-openvino.txt`, regenerate the hash locks on a Windows machine with Python 3.12, review the diff, then rebuild the launcher:
+After changing `resources\requirements.txt` or `resources\requirements-openvino.txt`, regenerate the hash locks on a Windows machine with Python 3.13, review the diff, then rebuild the launcher:
 
 ```powershell
-py -3.12 packaging\lock_requirements.py
+py -3.13 packaging\lock_requirements.py
 ```
 
 To move to a newer model revision, regenerate the model manifest (this needs the network), review the diff, then rebuild the launcher:
 
 ```powershell
-py -3.12 packaging\lock_models.py
+py -3.13 packaging\lock_models.py
 ```
 
 Run the tests:
 
 ```powershell
-py -3.12 -B -m unittest discover -s tests -v
+py -3.13 -B -m unittest discover -s tests -v
 ```

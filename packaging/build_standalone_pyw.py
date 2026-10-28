@@ -54,7 +54,7 @@ def encode_payload(payload: dict[str, object]) -> tuple[str, str]:
 
 def render_launcher(payload: dict[str, object], app_folder_name: str = APP_FOLDER_NAME) -> str:
     encoded, digest = encode_payload(payload)
-    return f'''#! python3.12
+    return f'''#! python3.13
 from __future__ import annotations
 
 import argparse
@@ -68,6 +68,7 @@ from pathlib import Path
 
 
 APP_FOLDER_NAME = "{app_folder_name}"
+REQUIRED_PYTHON = (3, 13)
 PAYLOAD_SHA256 = "{digest}"
 PAYLOAD_B64 = """
 {encoded}
@@ -137,6 +138,32 @@ def initialize_app(root: Path) -> Path:
     return root
 
 
+def wrong_python_message() -> str | None:
+    """The locked wheels only install on one 64-bit Python version, so refuse any other before extracting."""
+    if sys.version_info[:2] == REQUIRED_PYTHON and sys.maxsize > 2**32:
+        return None
+    required = ".".join(str(part) for part in REQUIRED_PYTHON)
+    bits = "64-bit" if sys.maxsize > 2**32 else "32-bit"
+    return (
+        f"Offline Meeting Transcriber needs 64-bit Python {{required}}.\\n\\n"
+        f"It was started with {{bits}} Python {{sys.version.split()[0]}}:\\n{{sys.executable}}\\n\\n"
+        f"Install 64-bit Python {{required}} from the company software portal, then open the launcher again."
+    )
+
+
+def show_error(title: str, message: str) -> None:
+    try:
+        import tkinter
+        from tkinter import messagebox
+
+        window = tkinter.Tk()
+        window.withdraw()
+        messagebox.showerror(title, message, parent=window)
+        window.destroy()
+    except Exception:
+        print(message, file=sys.stderr)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--init-only", action="store_true")
@@ -146,6 +173,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(list(sys.argv[1:] if argv is None else argv))
+    message = wrong_python_message()
+    if message:
+        show_error("Python version not supported", message)
+        return 1
     launcher_path = Path(__file__).resolve()
     install_root = Path(args.install_root).expanduser() if args.install_root else default_install_root(launcher_path)
     install_root = initialize_app(install_root)

@@ -75,6 +75,8 @@ IMPORTANT_MESSAGE_SECONDS = 5
 LAUNCH_COUNTDOWN_FONT_SIZE = 30
 RUNTIME_DIR = ".runtime"
 PACKAGE_DIR = "site-packages"
+# Records which Python built site-packages; compiled wheels for one version do not import on another.
+PACKAGE_PYTHON_FILE = "site-packages-python.txt"
 RUNTIME_ENV = "LOCAL_WHISPER_RUNTIME_ROOT"
 RUNTIME_APP_FOLDER_ENV = "LOCAL_WHISPER_RUNTIME_APP_FOLDER_NAME"
 RUNTIME_APP_FOLDER_NAME = "OfflineMeetingTranscriberRuntime"
@@ -1136,6 +1138,33 @@ def local_package_dir(root: Path) -> Path:
     return local_runtime_dir(root) / PACKAGE_DIR
 
 
+def current_package_python() -> str:
+    return f"{sys.implementation.cache_tag}-{'64' if sys.maxsize > 2**32 else '32'}bit"
+
+
+def package_python_matches(root: Path) -> bool:
+    marker = local_runtime_dir(root) / PACKAGE_PYTHON_FILE
+    try:
+        return marker.read_text(encoding="utf-8").strip() == current_package_python()
+    except OSError:
+        return False
+
+
+def write_package_python_marker(root: Path) -> None:
+    marker = local_runtime_dir(root) / PACKAGE_PYTHON_FILE
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(current_package_python() + "\n", encoding="utf-8")
+
+
+def discard_packages_from_other_python(root: Path) -> bool:
+    """Remove site-packages built by another Python (e.g. 3.12 before the move to 3.13) so pip starts clean."""
+    package_dir = local_package_dir(root)
+    if package_python_matches(root) or not package_dir.exists():
+        return False
+    shutil.rmtree(package_dir, ignore_errors=True)
+    return True
+
+
 def migrate_legacy_onedrive_runtime(root: Path) -> Path | None:
     legacy_runtime = root / RUNTIME_DIR
     target_runtime = local_runtime_dir(root)
@@ -1183,7 +1212,7 @@ def missing_runtime_imports(root: Path, required: Mapping[str, str] = REQUIRED_I
         return missing_imports(required)
 
     package_path = local_package_dir(root)
-    if not package_path.exists():
+    if not package_path.exists() or not package_python_matches(root):
         return list(required.keys())
 
     minimum_versions = runtime_required_minimum_versions()
@@ -2242,6 +2271,9 @@ def terminate_active_pip() -> None:
 
 def run_pip_install(root: Path, on_event, package_root: Path | None = None) -> PipInstallResult:
     package_root = package_root or installer_source_root()
+    if discard_packages_from_other_python(root):
+        detail = f"Removed packages installed by a different Python; reinstalling for {current_package_python()}"
+        on_event(PipProgressEvent("Clean install", detail, None, detail))
     local_package_dir(root).mkdir(parents=True, exist_ok=True)
     cmd = pip_install_command(root, package_root)
     command = subprocess.list2cmdline(cmd)
@@ -2273,6 +2305,8 @@ def run_pip_install(root: Path, on_event, package_root: Path | None = None) -> P
     finally:
         ACTIVE_PIP_PROCESSES.discard(process)
         close_windows_cpu_limit(process)
+    if code == 0:
+        write_package_python_marker(root)
     return PipInstallResult(code, command, list(recent_output))
 
 

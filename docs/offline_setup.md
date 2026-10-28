@@ -8,7 +8,7 @@ The app never uses the network after setup. For details, see the Network policy 
 
 ## 1. Python
 
-Use 64-bit Python 3.12 from the company software portal. The `.pyw` launcher needs it to start.
+Use 64-bit Python 3.13 from the company software portal. The `.pyw` launcher needs it to start.
 
 ## 2. Build a wheelhouse on an internet-connected machine
 
@@ -18,14 +18,14 @@ Download exactly the wheels in the hash lock. Add `-r .\resources\requirements-o
 
 ```powershell
 mkdir wheelhouse
-py -3.12 -m pip download --require-hashes --only-binary=:all: --no-deps `
+py -3.13 -m pip download --require-hashes --only-binary=:all: --no-deps `
   -r .\resources\requirements.lock.txt -d wheelhouse
 ```
 
 On the laptop, install the wheels into the app's private package folder. This is the folder setup would use. pip checks every wheel against the lock again, so a file changed on the way is refused:
 
 ```powershell
-py -3.12 -m pip install --no-index --find-links wheelhouse `
+py -3.13 -m pip install --no-index --find-links wheelhouse `
   --require-hashes --only-binary=:all: --no-deps `
   --target "$env:LOCALAPPDATA\OfflineMeetingTranscriberRuntime\site-packages" `
   -r .\resources\requirements.lock.txt
@@ -38,7 +38,7 @@ If the install folder is not inside OneDrive, use `OfflineMeetingTranscriber\.ru
 Download the commit pinned in `resources\model_manifest.json`:
 
 ```powershell
-py -3.12 -m pip install huggingface_hub
+py -3.13 -m pip install huggingface_hub
 huggingface-cli download distil-whisper/distil-large-v3.5-ct2 `
   --revision 9793ccc07920e0f830e1dba0343efcdf0ef8c903 `
   --local-dir faster-whisper `
@@ -66,7 +66,7 @@ On the next launch, setup checks every file against the SHA-256 values in `resou
 ## 4. Microphone check
 
 ```powershell
-py -3.12 -c "import sounddevice as sd; print(sd.query_devices())"
+py -3.13 -c "import sounddevice as sd; print(sd.query_devices())"
 ```
 
 Windows must allow desktop apps to use the microphone:

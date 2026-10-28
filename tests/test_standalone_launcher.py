@@ -67,6 +67,25 @@ class StandaloneLauncherTests(unittest.TestCase):
                     namespace["write_payload_file"](root, rel_path, "", "")
             self.assertFalse((root.parent / "escape.py").exists())
 
+    def test_launcher_targets_python_313(self):
+        content = LAUNCHER_PATH.read_text(encoding="utf-8")
+
+        self.assertEqual(content.splitlines()[0], "#! python3.13")
+        self.assertIn("REQUIRED_PYTHON = (3, 13)", content)
+
+    def test_launcher_refuses_other_python_before_extracting(self):
+        namespace = {"__name__": "embedded_launcher"}
+        exec(LAUNCHER_PATH.read_text(encoding="utf-8"), namespace)
+        namespace["REQUIRED_PYTHON"] = (3, 11)
+        shown = []
+        namespace["show_error"] = lambda title, message: shown.append(message)
+        namespace["initialize_app"] = lambda root: self.fail("extracted under the wrong Python")
+
+        self.assertEqual(namespace["main"]([]), 1)
+        self.assertEqual(len(shown), 1)
+        self.assertIn("64-bit Python 3.11", shown[0])
+        self.assertIn(sys.executable, shown[0])
+
     def test_launcher_sets_log_root_to_copied_file_folder(self):
         content = LAUNCHER_PATH.read_text(encoding="utf-8")
 

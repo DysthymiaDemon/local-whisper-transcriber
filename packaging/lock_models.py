@@ -2,7 +2,7 @@
 
 Run on a developer machine (network needed) when moving to a newer model revision:
 
-    py -3.12 packaging/lock_models.py
+    py -3.13 packaging/lock_models.py
 
 It writes resources/model_manifest.json. Setup downloads exactly that commit and refuses any file whose
 SHA-256 differs, so a later change on the Hub (or in transit) cannot swap the model. Review the diff before

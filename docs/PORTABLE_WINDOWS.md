@@ -22,7 +22,7 @@ OfflineMeetingTranscriber/
 
 ## Build on an internet-connected Windows machine
 
-Use the same Windows architecture as the target laptop and 64-bit Python 3.12. The build script creates its own virtual environment. It installs only the exact wheels in `resources\requirements.lock.txt` and `resources\requirements-build.lock.txt`, with `--require-hashes --only-binary=:all: --no-deps`, the same rules setup uses.
+Use the same Windows architecture as the target laptop and 64-bit Python 3.13. The build script creates its own virtual environment. It installs only the exact wheels in `resources\requirements.lock.txt` and `resources\requirements-build.lock.txt`, with `--require-hashes --only-binary=:all: --no-deps`, the same rules setup uses.
 
 ```powershell
 .\packaging\build_portable.ps1 -Clean
@@ -32,7 +32,7 @@ To build from a local wheelhouse, download the same locked wheels first:
 
 ```powershell
 mkdir wheelhouse
-py -3.12 -m pip download --require-hashes --only-binary=:all: --no-deps `
+py -3.13 -m pip download --require-hashes --only-binary=:all: --no-deps `
   -r .\resources\requirements.lock.txt -r .\resources\requirements-build.lock.txt -d wheelhouse
 .\packaging\build_portable.ps1 -Clean -Wheelhouse .\wheelhouse
 ```

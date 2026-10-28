@@ -1,5 +1,5 @@
 param(
-    [string]$Python = "py -3.12",
+    [string]$Python = "py -3.13",
     [string]$Wheelhouse = ".\wheelhouse",
     [switch]$SkipInstall,
     [switch]$Clean
