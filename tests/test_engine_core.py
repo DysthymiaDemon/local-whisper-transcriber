@@ -1,8 +1,11 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
@@ -23,6 +26,7 @@ from transcriber_engine import (
     effective_cpu_threads,
     default_wasapi_output_device,
     has_wasapi_output_device,
+    loopback_recorder_source,
     microphone_health_message,
     preferred_input_sample_rate,
     resample_audio,
@@ -101,6 +105,16 @@ class InputBlockBufferTests(unittest.TestCase):
         queued = buffer.pop()
         self.assertEqual(queued[0][0], 0.1)
 
+    def test_close_keeps_end_marker_when_queue_is_full(self):
+        buffer = InputBlockBuffer(max_blocks=2)
+        buffer.push_from_callback([1.0])
+        buffer.push_from_callback([2.0])
+
+        buffer.close()
+
+        self.assertEqual(buffer.pop(timeout=0), [2.0])
+        self.assertIsNone(buffer.pop(timeout=0))
+
 
 class MicrophoneDiagnosticsTests(unittest.TestCase):
     def test_rms_to_meter_percent_makes_real_microphone_levels_visible(self):
@@ -124,6 +138,28 @@ class MicrophoneDiagnosticsTests(unittest.TestCase):
 
     def test_microphone_health_accepts_audible_input(self):
         self.assertIsNone(microphone_health_message(block_count=10, peak_rms=0.01, chunk_count=1))
+
+    def test_loopback_health_talks_about_system_audio_not_the_microphone(self):
+        missing = microphone_health_message(0, 0.0, 0, CAPTURE_MODE_LOOPBACK)
+        silent = microphone_health_message(10, 0.00002, 0, CAPTURE_MODE_LOOPBACK)
+
+        self.assertIn("No system audio was received", missing)
+        self.assertIn("System audio looks silent", silent)
+        for message in (missing, silent):
+            self.assertNotIn("microphone", message.lower())
+        self.assertIsNone(microphone_health_message(10, 0.01, 1, CAPTURE_MODE_LOOPBACK))
+
+    def test_engine_stop_reports_missing_system_audio_in_loopback_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = EngineConfig(output_file=os.path.join(tmp, "out.txt"), capture_mode=CAPTURE_MODE_LOOPBACK)
+            engine = MeetingTranscriberEngine(config)
+            events = []
+            engine.on_event(lambda event_type, payload: events.append((event_type, payload)))
+
+            engine.stop()
+
+        messages = [payload["message"] for event_type, payload in events if event_type == "error"]
+        self.assertTrue(any("No system audio was received" in message for message in messages), messages)
 
     def test_engine_stop_emits_diagnostic_when_recording_was_silent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -540,6 +576,115 @@ class EngineConfigTests(unittest.TestCase):
                 errors = config.validate()
 
         self.assertTrue(any("no default playback device" in error for error in errors), errors)
+
+    @staticmethod
+    def _fake_soundcard(speakers, default_name):
+        fake_sc = type(sys)("soundcard")
+        fake_sc.picked = []
+        fake_sc.all_speakers = lambda: list(speakers)
+        fake_sc.default_speaker = lambda: next(s for s in speakers if s.name == default_name)
+
+        def get_microphone(id, include_loopback=False):
+            fake_sc.picked.append((id, include_loopback))
+            return f"loopback:{id}"
+
+        fake_sc.get_microphone = get_microphone
+        return fake_sc
+
+    def test_loopback_source_follows_default_or_named_output_device(self):
+        speakers = [SimpleNamespace(name="Speakers (Realtek)", id="{a}"), SimpleNamespace(name="Headset (HiBy W4)", id="{b}")]
+        fake_sc = self._fake_soundcard(speakers, "Headset (HiBy W4)")
+        fake_sd = SimpleNamespace(query_devices=lambda device: {"name": "Speakers (Realtek)"} if device == 10 else {})
+
+        with patch.dict(sys.modules, {"soundcard": fake_sc}):
+            default = loopback_recorder_source(fake_sd, None)
+            named = loopback_recorder_source(fake_sd, 10)
+            with self.assertRaisesRegex(RuntimeError, "not available for system audio"):
+                loopback_recorder_source(SimpleNamespace(query_devices=lambda device: {"name": "Unplugged"}), 4)
+
+        self.assertEqual(default, ("Headset (HiBy W4)", "loopback:{b}"))
+        self.assertEqual(named, ("Speakers (Realtek)", "loopback:{a}"))
+        self.assertEqual(fake_sc.picked, [("{b}", True), ("{a}", True)])
+
+    def _run_loopback_recording(self, tmp, source):
+        import threading
+
+        config = EngineConfig(
+            output_file=os.path.join(tmp, "out.txt"),
+            capture_mode=CAPTURE_MODE_LOOPBACK,
+            chunk_seconds=1.0,
+            overlap_seconds=0.0,
+        )
+        engine = MeetingTranscriberEngine(config)
+        events = []
+        engine.on_event(lambda event_type, payload: events.append((event_type, payload)))
+        fake_sd = type(sys)("sounddevice")
+        fake_sd.check_input_settings = lambda **kwargs: None
+        with patch.dict(sys.modules, {"sounddevice": fake_sd, "soundcard": type(sys)("soundcard")}), patch(
+            "transcriber_engine.os.name", "nt"
+        ), patch("transcriber_engine.default_wasapi_output_device", return_value=11), patch(
+            "transcriber_engine.has_wasapi_output_device", return_value=True
+        ), patch("transcriber_engine.preferred_output_sample_rate", return_value=16000), patch(
+            "transcriber_engine.com_initialized", nullcontext
+        ), patch("transcriber_engine.loopback_recorder_source", side_effect=source):
+            thread = threading.Thread(target=engine._recording_loop, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 5
+            while engine._raw_chunk_queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            engine._stop_event.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), "recording loop did not finish")
+        return engine, events
+
+    def test_loopback_recording_downmixes_all_output_channels(self):
+        import numpy as np
+
+        recorder_kwargs = []
+
+        class Recorder:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def record(self, numframes):
+                # Twice real time, like a soundcard block arriving every 100 ms, sped up.
+                time.sleep(numframes / 16000 / 2)
+                # A tone on the left channel only, as some meeting apps play voices.
+                left = 0.4 * np.sin(2 * np.pi * 440 * np.arange(numframes) / 16000)
+                return np.stack([left, np.zeros(numframes)], axis=1).astype(np.float32)
+
+        class Loopback:
+            def recorder(self, **kwargs):
+                recorder_kwargs.append(kwargs)
+                return Recorder()
+
+        def source(sd, device):
+            self.assertEqual(device, 11)
+            return "Headset (HiBy W4)", Loopback()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine, events = self._run_loopback_recording(tmp, source)
+
+        self.assertEqual(recorder_kwargs, [{"samplerate": 16000, "blocksize": 1600}])
+        self.assertGreater(engine._audio_block_count, 0)
+        self.assertGreater(engine._audio_peak_rms, 0.0)
+        chunk = engine._raw_chunk_queue.get_nowait()
+        self.assertIsInstance(chunk, AudioChunk)
+        self.assertFalse([payload for event_type, payload in events if event_type == "error"])
+
+    def test_loopback_capture_failure_is_reported_instead_of_hanging(self):
+        def source(sd, device):
+            raise RuntimeError("device unplugged")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine, events = self._run_loopback_recording(tmp, source)
+
+        messages = [payload["message"] for event_type, payload in events if event_type == "error"]
+        self.assertTrue(any("loopback capture failed: device unplugged" in message for message in messages), messages)
+        self.assertEqual(engine._audio_block_count, 0)
 
     def test_default_wasapi_output_device_reads_wasapi_host_api_default(self):
         fake_sd = type(sys)("sounddevice")

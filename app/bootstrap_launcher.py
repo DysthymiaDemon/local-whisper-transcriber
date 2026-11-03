@@ -41,6 +41,7 @@ from transcriber_engine import OPENVINO_REQUIRED_MODEL_FILES, faster_whisper_mis
 REQUIRED_IMPORTS: dict[str, str] = {
     "PySide6": "PySide6",
     "sounddevice": "sounddevice",
+    "soundcard": "soundcard",
     "faster-whisper": "faster_whisper",
     "av": "av",
     "huggingface_hub": "huggingface_hub",

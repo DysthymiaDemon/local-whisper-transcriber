@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import os
 import queue
 import re
 import tempfile
 import threading
 import time
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import ceil, log, pi
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 
 MIC_SILENCE_RMS_THRESHOLD = 0.0001
@@ -53,7 +56,23 @@ def rms_to_meter_percent(rms: float) -> int:
     return max(0, min(100, int(rms * 5000)))
 
 
-def microphone_health_message(block_count: int, peak_rms: float, chunk_count: int) -> str | None:
+def microphone_health_message(
+    block_count: int, peak_rms: float, chunk_count: int, capture_mode: str = CAPTURE_MODE_MIC
+) -> str | None:
+    if capture_mode == CAPTURE_MODE_LOOPBACK:
+        if block_count <= 0:
+            return (
+                "No system audio was received. Check that the meeting plays through the selected output device "
+                "(or the Windows default output), then try again."
+            )
+        if peak_rms <= MIC_SILENCE_RMS_THRESHOLD:
+            return (
+                "System audio looks silent. Check that the meeting is not muted and plays through the selected "
+                "output device."
+            )
+        if chunk_count <= 0:
+            return "Audio was received, but no transcription chunk was produced. Record for longer or reduce chunk seconds."
+        return None
     if block_count <= 0:
         return (
             "No microphone audio was received. Check Windows microphone permission, make sure the microphone is not "
@@ -149,6 +168,39 @@ def default_wasapi_output_device() -> Optional[int]:
     except Exception:
         return None
     return None
+
+
+def loopback_recorder_source(sd: Any, device: Optional[int]) -> tuple[str, Any]:
+    """soundcard loopback source for a WASAPI playback device; None means the Windows default playback device.
+
+    sounddevice cannot capture loopback (its WasapiSettings has no loopback option), so system audio is recorded
+    through soundcard. Devices are still listed and chosen by their sounddevice WASAPI index, matched by name.
+    """
+    import soundcard as sc
+
+    # WASAPI flags a harmless "data discontinuity" whenever playback starts or stops. soundcard adds an "always"
+    # filter for it on import, so this one must come after the import to take precedence.
+    warnings.filterwarnings("ignore", message="data discontinuity in recording")
+    if device is None:
+        speaker = sc.default_speaker()
+    else:
+        name = str(sd.query_devices(device).get("name", ""))
+        speaker = next((candidate for candidate in sc.all_speakers() if candidate.name == name), None)
+        if speaker is None:
+            raise RuntimeError(f"Output device {name!r} is not available for system audio capture.")
+    return str(speaker.name), sc.get_microphone(id=str(speaker.id), include_loopback=True)
+
+
+@contextmanager
+def com_initialized() -> Iterator[None]:
+    """soundcard talks to WASAPI over COM, which every capture thread must join (multithreaded apartment)."""
+    ole32 = ctypes.windll.ole32 if os.name == "nt" else None
+    result = ole32.CoInitializeEx(None, 0) if ole32 is not None else -1
+    try:
+        yield
+    finally:
+        if result >= 0:
+            ole32.CoUninitialize()
 
 
 def resample_audio(samples: Any, source_rate: int, target_rate: int) -> Any:
@@ -450,6 +502,18 @@ class InputBlockBuffer:
             # Prefer dropping audio block over blocking PortAudio callback.
             return
 
+    def close(self) -> None:
+        """Tell the reader the stream ended; a full queue loses its oldest block rather than the end marker."""
+        while True:
+            try:
+                self._queue.put_nowait(None)
+                return
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+
     def pop(self, timeout: float | None = None) -> Any:
         return self._queue.get(timeout=timeout)
 
@@ -749,6 +813,7 @@ class MeetingTranscriberEngine:
                 self._audio_block_count,
                 self._audio_peak_rms,
                 self._audio_chunk_count,
+                str(self.config.capture_mode or "").strip().lower(),
             )
         if diagnostic and not self.store.snapshot():
             self._emit("error", {"message": diagnostic})
@@ -941,6 +1006,14 @@ class MeetingTranscriberEngine:
                 if not self._pause_event.is_set():
                     q.push_from_callback(indata)
 
+            if source_name == CAPTURE_SOURCES_LOOPBACK:
+                if os.name != "nt":
+                    raise RuntimeError("Loopback capture requires Windows.")
+                if device is not None and not has_wasapi_output_device(device):
+                    raise RuntimeError("Selected loopback device is not WASAPI output.")
+                record_loopback(device, source_rate, q)
+                return
+
             kwargs: dict[str, Any] = {
                 "samplerate": source_rate,
                 "channels": 1,
@@ -948,19 +1021,6 @@ class MeetingTranscriberEngine:
                 "device": device,
                 "callback": callback,
             }
-
-            if source_name == CAPTURE_SOURCES_LOOPBACK:
-                if os.name != "nt":
-                    raise RuntimeError("Loopback capture requires Windows.")
-                if device is not None and not has_wasapi_output_device(device):
-                    raise RuntimeError("Selected loopback device is not WASAPI output.")
-                wasapi_settings = getattr(sd, "WasapiSettings", None)
-                if wasapi_settings is None:
-                    raise RuntimeError("Loopback capture requires WasapiSettings.")
-                try:
-                    kwargs["extra_settings"] = wasapi_settings(loopback=True)
-                except Exception as exc:
-                    raise RuntimeError(f"Loopback capture unavailable: {exc}") from exc
 
             self._emit("log", {"message": f"Opening {source_name} stream..."})
             with sd.InputStream(**kwargs):
@@ -973,14 +1033,44 @@ class MeetingTranscriberEngine:
                         )
                     },
                 )
-                if source_name == CAPTURE_SOURCES_LOOPBACK:
-                    self._emit(
-                        "log",
-                        {"message": "Loopback stream active. Ensure meeting output is routed to selected device."},
-                    )
                 self._stop_event.wait()
 
-            q.put(None)
+            q.close()
+
+        def record_loopback(device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
+            self._emit("log", {"message": f"Opening {CAPTURE_SOURCES_LOOPBACK} stream..."})
+            block_frames = max(1, source_rate // 10)
+            # Import before joining COM: soundcard joins COM itself on first import and treats "already joined"
+            # (S_FALSE) as an error.
+            import soundcard  # noqa: F401
+
+            with com_initialized():
+                speaker_name, loopback = loopback_recorder_source(sd, device)
+                with loopback.recorder(samplerate=source_rate, blocksize=block_frames) as recorder:
+                    self._emit(
+                        "log",
+                        {
+                            "message": (
+                                f"{CAPTURE_SOURCES_LOOPBACK} stream opened: {speaker_name} @ {source_rate} Hz. "
+                                "Ensure meeting output is routed to this device."
+                            )
+                        },
+                    )
+                    while not self._stop_event.is_set():
+                        block = recorder.record(numframes=block_frames)
+                        if not self._pause_event.is_set():
+                            # Every output channel, averaged to mono: some meeting apps play voices on one side only.
+                            q.push_from_callback(np.asarray(block, dtype=np.float32).mean(axis=1))
+            q.close()
+
+        def run_capture(source_name: str, device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
+            # A capture thread that dies silently leaves recording waiting forever on an empty queue.
+            try:
+                open_capture_stream(source_name, device, source_rate, q)
+            except Exception as exc:
+                failed_sources[source_name] = str(exc)
+                self._emit("error", {"message": f"{source_name} capture failed: {exc}"})
+                q.close()
 
         for source_name, source_device in specs:
             try:
@@ -993,7 +1083,7 @@ class MeetingTranscriberEngine:
                 source_preprocessors[source_name] = AudioPreprocessor(source_rate)
 
                 thread = threading.Thread(
-                    target=open_capture_stream,
+                    target=run_capture,
                     args=(source_name, source_device, source_rate, source_queues[source_name]),
                     name=f"capture-{source_name}",
                     daemon=True,

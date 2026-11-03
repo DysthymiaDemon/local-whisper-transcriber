@@ -139,7 +139,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `5e9b5247280030d8a36ae29f90b7f17b704f956a6daaf90f00663bc2cf289a63`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `fe3ce1edbddd5214a04c899df37ee3173c80f93214586e4eb448cea3ea254b8b`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
