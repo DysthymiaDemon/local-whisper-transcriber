@@ -585,7 +585,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             output_devices = []
             self._append_log(f"Output device discovery failed: {exc}")
-        self.system_device_combo.addItem("Default output", None)
+        # Records every playback device and follows plugging in or out (see loopback_speakers).
+        self.system_device_combo.addItem("All outputs (headset, earphones or speakers)", None)
         for device in output_devices:
             index = int(device["index"])
             self._output_devices_by_index[index] = device
@@ -635,7 +636,7 @@ class MainWindow(QMainWindow):
     def _is_selected_system_device_wasapi(self) -> bool:
         device_index = self._selected_system_device()
         if device_index is None:
-            # "Default output" follows the Windows default playback device under WASAPI.
+            # "All outputs" needs at least one WASAPI playback device, which Windows then reports as the default.
             return default_wasapi_output_device() is not None
         return bool(self._output_devices_by_index.get(device_index, {}).get("wasapi", False))
 

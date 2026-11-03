@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import warnings
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from math import ceil, log, pi
@@ -19,6 +20,11 @@ from typing import Any, Callable, Iterator, Optional
 
 MIC_SILENCE_RMS_THRESHOLD = 0.0001
 DEFAULT_NOISE_FLOOR = 0.0008
+# System audio looks for newly connected playback devices (headset plugged in, Bluetooth on) this often.
+LOOPBACK_RESCAN_SECONDS = 2.0
+# How long the mixer waits for a slow device's block before mixing the others without it.
+LOOPBACK_MIX_WAIT_SECONDS = 0.3
+LOOPBACK_MAX_PENDING_BLOCKS = 50
 CAPTURE_MODE_MIC = "mic"
 CAPTURE_MODE_LOOPBACK = "loopback"
 CAPTURE_MODE_MIXED = "mixed"
@@ -170,25 +176,28 @@ def default_wasapi_output_device() -> Optional[int]:
     return None
 
 
-def loopback_recorder_source(sd: Any, device: Optional[int]) -> tuple[str, Any]:
-    """soundcard loopback source for a WASAPI playback device; None means the Windows default playback device.
+def loopback_speakers(sd: Any, device: Optional[int]) -> list[Any]:
+    """Playback devices to record system audio from, as soundcard speakers.
 
-    sounddevice cannot capture loopback (its WasapiSettings has no loopback option), so system audio is recorded
-    through soundcard. Devices are still listed and chosen by their sounddevice WASAPI index, matched by name.
+    "Default output" (None) means every active playback device, so the meeting is heard whether it plays through
+    the headset, earphones or speakers, including a device the meeting app picked itself. Otherwise only the
+    chosen device, which is listed by its sounddevice WASAPI index and matched to soundcard by name. sounddevice
+    cannot capture loopback (its WasapiSettings has no loopback option), so system audio is recorded through
+    soundcard.
     """
     import soundcard as sc
 
     # WASAPI flags a harmless "data discontinuity" whenever playback starts or stops. soundcard adds an "always"
     # filter for it on import, so this one must come after the import to take precedence.
     warnings.filterwarnings("ignore", message="data discontinuity in recording")
+    speakers = list(sc.all_speakers())
     if device is None:
-        speaker = sc.default_speaker()
-    else:
-        name = str(sd.query_devices(device).get("name", ""))
-        speaker = next((candidate for candidate in sc.all_speakers() if candidate.name == name), None)
-        if speaker is None:
-            raise RuntimeError(f"Output device {name!r} is not available for system audio capture.")
-    return str(speaker.name), sc.get_microphone(id=str(speaker.id), include_loopback=True)
+        return speakers
+    name = str(sd.query_devices(device).get("name", ""))
+    chosen = [speaker for speaker in speakers if speaker.name == name][:1]
+    if not chosen:
+        raise RuntimeError(f"Output device {name!r} is not available for system audio capture.")
+    return chosen
 
 
 @contextmanager
@@ -845,11 +854,8 @@ class MeetingTranscriberEngine:
         if capture_mode in {CAPTURE_MODE_MIC, CAPTURE_MODE_MIXED}:
             specs.append((CAPTURE_SOURCES_MIC, self.config.input_device))
         if capture_mode in {CAPTURE_MODE_LOOPBACK, CAPTURE_MODE_MIXED}:
-            system_device = self.config.system_device_index
-            if system_device is None:
-                # "Default output": follow whatever Windows plays through now.
-                system_device = default_wasapi_output_device()
-            specs.append((CAPTURE_SOURCES_LOOPBACK, system_device))
+            # None ("Default output") records every playback device; see loopback_speakers.
+            specs.append((CAPTURE_SOURCES_LOOPBACK, self.config.system_device_index))
 
         if not specs:
             self._emit(
@@ -1042,25 +1048,83 @@ class MeetingTranscriberEngine:
             block_frames = max(1, source_rate // 10)
             # Import before joining COM: soundcard joins COM itself on first import and treats "already joined"
             # (S_FALSE) as an error.
-            import soundcard  # noqa: F401
+            import soundcard
 
-            with com_initialized():
-                speaker_name, loopback = loopback_recorder_source(sd, device)
-                with loopback.recorder(samplerate=source_rate, blocksize=block_frames) as recorder:
-                    self._emit(
-                        "log",
-                        {
-                            "message": (
-                                f"{CAPTURE_SOURCES_LOOPBACK} stream opened: {speaker_name} @ {source_rate} Hz. "
-                                "Ensure meeting output is routed to this device."
-                            )
-                        },
+            device_blocks: dict[str, deque] = {}
+            device_threads: dict[str, threading.Thread] = {}
+            blocks_lock = threading.Lock()
+
+            def record_device(device_id: str, name: str) -> None:
+                try:
+                    with com_initialized():
+                        loopback = soundcard.get_microphone(id=device_id, include_loopback=True)
+                        with loopback.recorder(samplerate=source_rate, blocksize=block_frames) as recorder:
+                            self._emit("log", {"message": f"System audio: listening to {name} @ {source_rate} Hz"})
+                            while not self._stop_event.is_set():
+                                # Every channel, averaged to mono: some meeting apps play voices on one side only.
+                                block = np.asarray(recorder.record(numframes=block_frames), dtype=np.float32)
+                                with blocks_lock:
+                                    device_blocks[device_id].append(block.mean(axis=1))
+                except Exception as exc:
+                    # Unplugged mid-meeting: the other devices carry on, and the rescan picks it up if it returns.
+                    if not self._stop_event.is_set():
+                        self._emit("log", {"message": f"System audio: stopped listening to {name} ({exc})"})
+
+            def listen_to_new_devices(first_scan: bool) -> None:
+                try:
+                    speakers = loopback_speakers(sd, device)
+                except Exception:
+                    if first_scan:
+                        raise
+                    return
+                for speaker in speakers:
+                    device_id = str(speaker.id)
+                    running = device_threads.get(device_id)
+                    if running is not None and running.is_alive():
+                        continue
+                    with blocks_lock:
+                        device_blocks[device_id] = deque(maxlen=LOOPBACK_MAX_PENDING_BLOCKS)
+                    thread = threading.Thread(
+                        target=record_device,
+                        args=(device_id, str(speaker.name)),
+                        name=f"capture-loopback-{len(device_threads)}",
+                        daemon=True,
                     )
-                    while not self._stop_event.is_set():
-                        block = recorder.record(numframes=block_frames)
+                    device_threads[device_id] = thread
+                    thread.start()
+                if first_scan and not speakers:
+                    self._emit("log", {"message": "System audio: no playback device yet; waiting for headset or speakers."})
+
+            # The whole scan-and-mix loop stays in COM: soundcard reads device names and ids through COM.
+            with com_initialized():
+                listen_to_new_devices(first_scan=True)
+                next_scan = time.monotonic() + LOOPBACK_RESCAN_SECONDS
+                waiting_since: float | None = None
+                while not self._stop_event.is_set():
+                    now = time.monotonic()
+                    if now >= next_scan:
+                        listen_to_new_devices(first_scan=False)
+                        next_scan = now + LOOPBACK_RESCAN_SECONDS
+                    mixed = None
+                    with blocks_lock:
+                        live = [device_id for device_id, thread in device_threads.items() if thread.is_alive()]
+                        pending = [blocks for blocks in device_blocks.values() if blocks]
+                        # Mix once every live device has its next block, or after a short wait so one stalled
+                        # device cannot hold up the rest. Idle devices deliver silence, so they add nothing.
+                        all_ready = all(device_blocks[device_id] for device_id in live)
+                        waited = waiting_since is not None and now - waiting_since >= LOOPBACK_MIX_WAIT_SECONDS
+                        if pending and (all_ready or waited):
+                            mixed = sum(blocks.popleft() for blocks in pending)
+                    if mixed is not None:
+                        waiting_since = None
                         if not self._pause_event.is_set():
-                            # Every output channel, averaged to mono: some meeting apps play voices on one side only.
-                            q.push_from_callback(np.asarray(block, dtype=np.float32).mean(axis=1))
+                            q.push_from_callback(np.clip(mixed, -1.0, 1.0))
+                        continue
+                    if pending and waiting_since is None:
+                        waiting_since = now
+                    time.sleep(0.01)
+            for thread in device_threads.values():
+                thread.join(timeout=1.0)
             q.close()
 
         def run_capture(source_name: str, device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
@@ -1076,7 +1140,9 @@ class MeetingTranscriberEngine:
             try:
                 source_rate = preferred_input_sample_rate(sd, source_device, model_sample_rate)
                 if source_name == CAPTURE_SOURCES_LOOPBACK:
-                    source_rate = preferred_output_sample_rate(sd, source_device, model_sample_rate)
+                    # soundcard converts every device to this one rate, so one rate serves all of them.
+                    rate_device = source_device if source_device is not None else default_wasapi_output_device()
+                    source_rate = preferred_output_sample_rate(sd, rate_device, model_sample_rate)
                 source_queues[source_name] = InputBlockBuffer()
                 source_buffers[source_name] = np.empty((0,), dtype=np.float32)
                 source_rates[source_name] = source_rate

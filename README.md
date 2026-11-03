@@ -43,7 +43,7 @@ Transcript lines look like this:
 ### Capture modes
 
 - **Microphone**: your own microphone.
-- **System audio (loopback)**: what the laptop plays, for example the other people in a Teams call. This needs a WASAPI output device.
+- **System audio (loopback)**: what the laptop plays, for example the other people in a Teams call. This needs a WASAPI output device. With **Output** set to **All outputs**, the default, it records every playback device at once (headset, earphones and speakers), so it hears the meeting whichever device the meeting app uses. A headset plugged in or switched on mid-meeting is picked up within about 2 seconds. To record only one device, choose it under **Output**.
 - **Mixed**: microphone and system audio together.
 
 ### Advanced settings
@@ -139,7 +139,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `fe3ce1edbddd5214a04c899df37ee3173c80f93214586e4eb448cea3ea254b8b`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `ad5154ab337c2df6d986691b6252d0896655da2a4bc4fdd51d1694c596f90bdd`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
