@@ -2,8 +2,6 @@
 
 ## Instructions
 
-- Always start and keep caveman mode on.
-- If caveman mode was off at the start of a new chat, report that status.
 - For blocked model downloads, see [offline setup and CPU model sources](docs/offline_setup.md#cpu-model-sources).
 - For AMD Vulkan setup and recovery, see [AMD Radeon](README.md#amd-radeon), [app verification](docs/offline_setup.md#verification-notes) and the [Radeon 740M benchmark](optional%20npu%20acceleration.md#radeon-740m-vulkan-benchmark-22-december-2026).
 - When the user asks for `git add commit push`, stage relevant repo changes, commit with an appropriate summary and description, and push the current branch without asking again.
