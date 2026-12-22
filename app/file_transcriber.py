@@ -88,9 +88,10 @@ class DecodedAudio:
         self._job = None
         self._stderr = bytearray()
         self._blocks: queue.Queue = queue.Queue(maxsize=8)
+        self._readers: list[threading.Thread] = []
         self.process = subprocess.Popen(
             decoder_command(input_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         try:
             self._job = contain_process(self.process, DECODER_MEMORY_LIMIT_BYTES)
@@ -102,35 +103,49 @@ class DecodedAudio:
             assert self.process.stdin is not None
             self.process.stdin.write(b"g")  # Contained now: let the decoder open the file.
             self.process.stdin.close()
+            for name, target in (("decoder-stdout", self._read_stdout), ("decoder-stderr", self._read_stderr)):
+                thread = threading.Thread(target=target, name=name, daemon=True)
+                thread.start()
+                self._readers.append(thread)
         except Exception:
             self.close()
             raise
-        threading.Thread(target=self._read_stdout, name="decoder-stdout", daemon=True).start()
-        threading.Thread(target=self._read_stderr, name="decoder-stderr", daemon=True).start()
         header = self._next_item()
         if header is None:
             self._raise_decoder_failure()
             return  # Cancelled before the decoder started.
         try:
             self.duration = json.loads(header.decode("utf-8"))["duration"]
-        except (ValueError, KeyError, UnicodeDecodeError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             self.close()
             raise RuntimeError("The audio decoder sent an unreadable header.") from exc
+
+    def _enqueue(self, block: bytes | None) -> bool:
+        while not self.cancelled.is_set():
+            try:
+                self._blocks.put(block, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+            except queue.ShutDown:
+                break
+        return False
 
     def _read_stdout(self) -> None:
         stdout = self.process.stdout
         assert stdout is not None
         try:
-            self._blocks.put(stdout.readline() or None)
-            while True:
+            header = stdout.readline()
+            if not header or not self._enqueue(header):
+                return
+            while not self.cancelled.is_set():
                 data = stdout.read(DECODER_READ_BYTES)
-                if not data:
+                if not data or not self._enqueue(data):
                     break
-                self._blocks.put(data)
         except (OSError, ValueError):
             pass
         finally:
-            self._blocks.put(None)
+            self._enqueue(None)
 
     def _read_stderr(self) -> None:
         stderr = self.process.stderr
@@ -150,6 +165,8 @@ class DecodedAudio:
                 return None
             try:
                 return self._blocks.get(timeout=0.25)
+            except queue.ShutDown:
+                return None
             except queue.Empty:
                 waited += 0.25
                 if waited >= self.idle_timeout:
@@ -197,6 +214,9 @@ class DecodedAudio:
             self._raise_decoder_failure()
 
     def close(self) -> None:
+        # Python 3.13: discard buffered PCM and wake producers even if the consumer
+        # stopped at a full queue, including a producer waiting to send EOF.
+        self._blocks.shutdown(immediate=True)
         if self.process.poll() is None:
             try:
                 self.process.kill()
@@ -204,6 +224,8 @@ class DecodedAudio:
                 pass
         close_job(self._job)
         self._job = None
+        for reader in self._readers:
+            reader.join(timeout=2)
         # A rejected decoder can fail during construction, before __exit__ runs
         # and before the start pipe has been closed.
         for stream in (self.process.stdin, self.process.stdout, self.process.stderr):

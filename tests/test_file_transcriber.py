@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -85,6 +86,30 @@ class FileTranscriptionTests(unittest.TestCase):
         return patch.object(file_transcriber, "decoder_command",
                             return_value=[sys.executable, "-I", "-c", code])
 
+    def test_full_queue_releases_readers_and_pcm_on_cancel_or_close(self):
+        # Eight blocks fill the queue. The producer then waits on either EOF or another block.
+        for count, cancel in ((8, True), (12, True), (12, False)):
+            with self.subTest(blocks=count, cancel=cancel):
+                code = (
+                    "import sys; sys.stdin.buffer.read(1); print('{\"duration\": 10}', flush=True); "
+                    f"sys.stdout.buffer.write(bytes({count * file_transcriber.DECODER_READ_BYTES}))"
+                )
+                cancelled = threading.Event()
+                with self.fake_decoder(code), DecodedAudio(self.source, cancelled) as decoder:
+                    deadline = time.monotonic() + 3
+                    while not decoder._blocks.full() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(decoder._blocks.full())
+                    if cancel:
+                        cancelled.set()
+                    start = time.monotonic()
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertTrue(decoder._blocks.empty())
+                self.assertEqual(len(decoder._readers), 2)
+                self.assertFalse(any(reader.is_alive() for reader in decoder._readers))
+                self.assertIsNotNone(decoder.process.poll())
+                decoder.close()  # Repeated cleanup is safe.
+
     def test_decoder_is_never_started_without_its_safety_limits_on_windows(self):
         marker = self.root / "opened.txt"
         code = ("import sys; data = sys.stdin.buffer.read(1)\n"
@@ -166,10 +191,48 @@ class FileTranscriptionTests(unittest.TestCase):
         from unittest.mock import MagicMock
         context = MagicMock()
         context.__enter__.return_value = container
-        with patch("av.open", return_value=context) as opened:
+        def check_input(source, **kwargs):
+            self.assertEqual(Path(source.name), self.source.resolve())
+            self.assertTrue(source.readable())
+            self.assertFalse(source.writable())
+            self.assertEqual(kwargs["container_options"]["protocol_whitelist"], "none")
+            for name in ("second.wav", "https://example.invalid/media"):
+                with self.assertRaises(PermissionError):
+                    kwargs["io_open"](name, 1, {})
+            return context
+
+        with patch("av.open", side_effect=check_input) as opened:
             with self.assertRaisesRegex(ValueError, "no audio track"):
                 audio_decode_worker.decode_to(io.BytesIO(), str(self.source))
-        self.assertEqual(opened.call_args.kwargs["options"], {"protocol_whitelist": "file"})
+        self.assertTrue(opened.call_args.args[0].closed)
+
+    def test_unapproved_format_is_rejected_regardless_of_extension(self):
+        import io
+        import audio_decode_worker
+        import av
+        # A valid single-file container outside the supported list, with a misleading suffix.
+        with av.open(str(self.source), "w", format="flac") as output:
+            stream = output.add_stream("flac", rate=16000)
+            stream.layout = "mono"
+            frame = av.AudioFrame(format="s16", layout="mono", samples=1600)
+            frame.sample_rate = 16000
+            frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+            output.mux(stream.encode(frame))
+            output.mux(stream.encode(None))
+        with av.open(str(self.source)) as container:
+            self.assertEqual(container.format.name, "flac")
+        with self.assertRaises(av.error.FFmpegError):
+            audio_decode_worker.decode_to(io.BytesIO(), str(self.source))
+
+    def test_decoder_requires_explicit_start_signal(self):
+        import io
+        import audio_decode_worker
+        for data in (b"", b"x"):
+            with patch("offline_guard.enforce_offline"), patch.object(sys, "stdin", SimpleNamespace(
+                buffer=io.BytesIO(data)
+            )), patch.object(sys, "stderr", io.StringIO()), patch.object(audio_decode_worker, "decode_to") as decode:
+                self.assertEqual(audio_decode_worker.main([str(self.source)]), audio_decode_worker.DECODE_EXIT_ERROR)
+                decode.assert_not_called()
 
     def test_decoder_only_opens_existing_local_files(self):
         import audio_decode_worker

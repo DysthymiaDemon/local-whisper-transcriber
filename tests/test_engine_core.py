@@ -26,6 +26,7 @@ from transcriber_engine import (
     effective_cpu_threads,
     default_wasapi_output_device,
     has_wasapi_output_device,
+    list_output_devices,
     loopback_speakers,
     microphone_health_message,
     preferred_input_sample_rate,
@@ -533,22 +534,11 @@ class EngineConfigTests(unittest.TestCase):
         self.assertEqual(effective_cpu_threads(6, "cpu"), 6)
         self.assertEqual(effective_cpu_threads(0, "cuda"), 0)
 
-    def test_validate_rejects_loopback_without_wasapi_device(self):
+    def test_legacy_index_requires_reselection_even_if_still_valid(self):
         with tempfile.TemporaryDirectory() as tmp:
-            whisper = os.path.join(tmp, "whisper")
-            os.mkdir(whisper)
-            write_model_files(whisper)
-            config = EngineConfig(
-                whisper_model_dir=whisper,
-                output_file=os.path.join(tmp, "out.txt"),
-                capture_mode=CAPTURE_MODE_LOOPBACK,
-                system_device_index=3,
-            )
-
-            with patch("transcriber_engine.has_wasapi_output_device", return_value=False):
-                errors = config.validate()
-
-        self.assertTrue(any("WASAPI output" in error for error in errors))
+            config = self._loopback_config(tmp, system_device_index=3)
+            self.assertEqual(config.loopback_id, "")
+            self.assertTrue(any("Choose a system output" in error for error in config.validate()))
 
     def _loopback_config(self, tmp, system_device_index=None):
         whisper = os.path.join(tmp, "whisper")
@@ -564,7 +554,9 @@ class EngineConfigTests(unittest.TestCase):
     def test_validate_accepts_default_output_when_windows_has_a_wasapi_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = self._loopback_config(tmp)
-            with patch("transcriber_engine.default_wasapi_output_device", return_value=7):
+            with patch("transcriber_engine.default_wasapi_output_device", return_value=7), patch(
+                "transcriber_engine.os", SimpleNamespace(name="nt")
+            ):
                 errors = config.validate()
 
         self.assertFalse(any("playback device" in error or "loopback" in error.lower() for error in errors), errors)
@@ -582,6 +574,7 @@ class EngineConfigTests(unittest.TestCase):
         """devices: {speaker name: record(numframes) -> frames x channels}; change it to plug devices in or out."""
         fake_sc = type(sys)("soundcard")
         fake_sc.opened = []
+        fake_sc.closed = []
 
         class Recorder:
             def __init__(self, name):
@@ -591,6 +584,7 @@ class EngineConfigTests(unittest.TestCase):
                 return self
 
             def __exit__(self, *exc):
+                fake_sc.closed.append(self.name)
                 return False
 
             def record(self, numframes):
@@ -601,6 +595,8 @@ class EngineConfigTests(unittest.TestCase):
         class Loopback:
             def __init__(self, name):
                 self.name = name
+                self.id = "{" + name + "}"
+                self.isloopback = True
 
             def recorder(self, **kwargs):
                 fake_sc.opened.append((self.name, kwargs))
@@ -630,26 +626,63 @@ class EngineConfigTests(unittest.TestCase):
 
     def test_loopback_speakers_lists_every_output_or_only_the_chosen_one(self):
         fake_sc = self._fake_soundcard({"Speakers (Realtek)": self._silence, "Headset (HiBy W4)": self._silence})
-        fake_sd = SimpleNamespace(
-            query_devices=lambda device: {"name": "Speakers (Realtek)"} if device == 10 else {"name": "Unplugged"}
-        )
-
         with patch.dict(sys.modules, {"soundcard": fake_sc}):
-            every = [speaker.name for speaker in loopback_speakers(fake_sd, None)]
-            chosen = [speaker.name for speaker in loopback_speakers(fake_sd, 10)]
+            every = [speaker.name for speaker in loopback_speakers(None)]
+            chosen = [speaker.name for speaker in loopback_speakers("{Speakers (Realtek)}")]
             with self.assertRaisesRegex(RuntimeError, "not available for system audio"):
-                loopback_speakers(fake_sd, 4)
+                loopback_speakers("{Unplugged}")
 
         self.assertEqual(every, ["Speakers (Realtek)", "Headset (HiBy W4)"])
         self.assertEqual(chosen, ["Speakers (Realtek)"])
 
-    def _run_loopback_recording(self, tmp, fake_sc, until=None, system_device_index=None, during=None):
+    def test_same_name_outputs_keep_their_ids_through_discovery_and_rescans(self):
+        for selected, other in (("A", "B"), ("B", "A")):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as tmp:
+                fake_sc = self._fake_soundcard({"A": self._tone, "B": self._tone})
+                speakers = fake_sc.all_speakers()
+                for speaker in speakers:
+                    speaker.name = "USB"
+                fake_sc.all_speakers = lambda: speakers.copy()
+                with patch.dict(sys.modules, {"soundcard": fake_sc}), patch(
+                    "transcriber_engine.os", SimpleNamespace(name="nt")
+                ), patch("transcriber_engine.com_initialized", nullcontext):
+                    outputs = list_output_devices()
+                self.assertEqual([d["id"] for d in outputs], ["{A}", "{B}"])
+
+                scans = []
+
+                def rescan():
+                    scans.append(True)
+                    if len(scans) == 1:
+                        return speakers
+                    if len(scans) == 2:
+                        return speakers[::-1]
+                    return [s for s in speakers if s.id == "{" + other + "}"]
+
+                fake_sc.all_speakers = rescan
+                self._run_loopback_recording(
+                    tmp, fake_sc, system_device_id="{" + selected + "}", until=lambda: len(scans) >= 4
+                )
+                self.assertGreaterEqual(len(scans), 4)
+                self.assertEqual([name for name, _ in fake_sc.opened], [selected])
+
+    def test_loopback_rejects_name_fallback_if_endpoint_disappears_before_open(self):
+        fake_sc = self._fake_soundcard({"A": self._tone, "B": self._tone})
+        lookup = fake_sc.get_microphone
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            fake_sc, "get_microphone", return_value=lookup("{B}")
+        ) as substitute:
+            self._run_loopback_recording(tmp, fake_sc, system_device_id="{A}", until=lambda: substitute.called)
+        substitute.assert_called_with(id="{A}", include_loopback=True)
+        self.assertEqual(fake_sc.opened, [])
+
+    def _run_loopback_recording(self, tmp, fake_sc, until=None, system_device_id=None, during=None):
         import threading
 
         config = EngineConfig(
             output_file=os.path.join(tmp, "out.txt"),
             capture_mode=CAPTURE_MODE_LOOPBACK,
-            system_device_index=system_device_index,
+            system_device_id=system_device_id,
             chunk_seconds=1.0,
             overlap_seconds=0.0,
         )
@@ -663,14 +696,14 @@ class EngineConfigTests(unittest.TestCase):
         with patch.dict(sys.modules, {"sounddevice": fake_sd, "soundcard": fake_sc}), patch(
             "transcriber_engine.os.name", "nt"
         ), patch("transcriber_engine.default_wasapi_output_device", return_value=11), patch(
-            "transcriber_engine.has_wasapi_output_device", return_value=True
-        ), patch("transcriber_engine.preferred_output_sample_rate", return_value=16000), patch(
+            "transcriber_engine.preferred_output_sample_rate", return_value=16000
+        ), patch(
             "transcriber_engine.com_initialized", nullcontext
         ), patch("transcriber_engine.LOOPBACK_RESCAN_SECONDS", 0.05):
             thread = threading.Thread(target=engine._recording_loop, daemon=True)
             thread.start()
             if during is not None:
-                during()
+                during(engine)
             deadline = time.monotonic() + 5
             while not until() and thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -700,6 +733,75 @@ class EngineConfigTests(unittest.TestCase):
         self.assertIsInstance(engine._raw_chunk_queue.get_nowait(), AudioChunk)
         self.assertFalse(self._messages(events, "error"))
 
+    def test_loopback_discards_paused_and_in_flight_reads_from_delayed_outputs(self):
+        import threading
+
+        import numpy as np
+
+        first_mix = threading.Event()
+        delayed = threading.Event()
+        pending = threading.Event()
+        paused = threading.Event()
+        resumed = threading.Event()
+        reads = 0
+        first_headset_block = True
+
+        def slow_output(frames):
+            nonlocal first_headset_block
+            if first_headset_block:
+                first_headset_block = False
+                return self._silence(frames)
+            if not delayed.is_set():
+                delayed.set()
+                resumed.wait(3)  # This read spans both transitions.
+                return np.full((frames, 2), 0.5)
+            return self._silence(frames)
+
+        def fast_output(frames):
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                return np.full((frames, 2), 0.125)
+            if reads == 2:
+                delayed.wait(3)
+                return np.full((frames, 2), 0.375)  # Pending when Pause clears the queue.
+            if not resumed.is_set():
+                pending.set()
+                paused.wait(3)
+                return np.full((frames, 2), 0.5)
+            return np.full((frames, 2), 0.25)
+
+        def pause_and_resume(engine):
+            if first_mix.wait(3) and pending.wait(3):
+                engine.pause()
+                paused.set()
+                deadline = time.monotonic() + 2
+                while "Speakers" not in fake_sc.closed and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("Speakers", fake_sc.closed)
+                self.assertEqual(reads, 3)
+                engine.resume()
+            resumed.set()
+
+        def keep_markers(samples):
+            first_mix.set()
+            return samples
+
+        # Pair the first ordinary block, then stall the headset until Resume.
+        devices = {"Speakers": fast_output, "Headset": slow_output}
+        fake_sc = self._fake_soundcard(devices)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            AudioPreprocessor, "process", side_effect=keep_markers
+        ), patch("transcriber_engine.LOOPBACK_MIX_WAIT_SECONDS", 10):
+            engine, events = self._run_loopback_recording(tmp, fake_sc, during=pause_and_resume)
+
+        self.assertFalse(self._messages(events, "error"))
+        self.assertTrue(delayed.is_set() and paused.is_set())
+        self.assertCountEqual([name for name, _ in fake_sc.opened], ["Speakers", "Headset"] * 2)
+        chunk = engine._raw_chunk_queue.get_nowait()
+        self.assertIsInstance(chunk, AudioChunk)
+        self.assertEqual(set(np.unique(chunk.samples)), {0.125, 0.25})
+
     def test_loopback_picks_up_a_headset_connected_mid_recording(self):
         devices = {"Speakers (Realtek)": self._silence}
         fake_sc = self._fake_soundcard(devices)
@@ -707,7 +809,7 @@ class EngineConfigTests(unittest.TestCase):
         def heard_headset():
             return any(name == "Headset (HiBy W4)" for name, _ in fake_sc.opened)
 
-        def plug_in_headset():
+        def plug_in_headset(_engine):
             time.sleep(0.2)
             devices["Headset (HiBy W4)"] = self._tone
 
@@ -741,10 +843,10 @@ class EngineConfigTests(unittest.TestCase):
         fake_sc = self._fake_soundcard({"Speakers (Realtek)": self._tone})
 
         with tempfile.TemporaryDirectory() as tmp:
-            engine, events = self._run_loopback_recording(tmp, fake_sc, system_device_index=10)
+            engine, events = self._run_loopback_recording(tmp, fake_sc, system_device_id="{Unplugged}")
 
         messages = self._messages(events, "error")
-        expected = "loopback capture failed: Output device 'Unplugged' is not available"
+        expected = "loopback capture failed: Selected WASAPI output is not available"
         self.assertTrue(any(expected in message for message in messages), messages)
         self.assertEqual(engine._audio_block_count, 0)
 
@@ -907,11 +1009,12 @@ class OpenVinoWrapperTests(unittest.TestCase):
                 )
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"openvino_genai": self.make_module(Pipeline)}):
-            model = OpenVinoWhisperModel(tmp, "GPU", "en")
-            cache_requested = "CACHE_DIR" in model.pipeline.kwargs
+            model_dir = Path(tmp) / "model"
+            (model_dir / ".ov_cache").mkdir(parents=True)
+            model = OpenVinoWhisperModel(str(model_dir), "GPU", "en")
+            self.assertNotIn("CACHE_DIR", model.pipeline.kwargs)  # No trusted revision for a custom folder.
             segments, _ = model.transcribe([0.0] * 16000 * 4)
 
-        self.assertTrue(cache_requested)
         self.assertEqual(options["language"], "<|en|>")
         self.assertTrue(options["return_timestamps"])
         self.assertEqual([(s.text, s.start, s.end) for s in segments], [("Hello team.", 0.4, 2.0), ("Next item.", 2.5, 4.0)])

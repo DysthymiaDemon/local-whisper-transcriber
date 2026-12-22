@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import re
+import stat
 import textwrap
 import zlib
 from pathlib import Path
@@ -14,17 +15,59 @@ OUTPUT_FILE = PROJECT_ROOT / "Open Offline Meeting Transcriber.pyw"
 README_FILE = PROJECT_ROOT / "README.md"
 README_CHECKSUM_PATTERN = re.compile(r"(`Open Offline Meeting Transcriber\.pyw` SHA-256: `)[0-9a-f]{64}(`)")
 PAYLOAD_DIRS = ("app", "resources")
+# Review release inputs explicitly. A working tree may contain local data and ignored files.
+PAYLOAD_FILES = (
+    "app/app_config.py",
+    "app/audio_decode_worker.py",
+    "app/bootstrap_launcher.py",
+    "app/file_transcriber.py",
+    "app/meeting_transcriber_gui.py",
+    "app/model_integrity.py",
+    "app/model_picker.py",
+    "app/offline_guard.py",
+    "app/openai_models.py",
+    "app/setup_pip.py",
+    "app/setup_speed.py",
+    "app/transcriber_engine.py",
+    "app/ui_helpers.py",
+    "app/ui_theme.py",
+    "app/vulkan_assets.py",
+    "app/vulkan_model.py",
+    "app/vulkan_worker.py",
+    "app/win_job.py",
+    "resources/OpenAI-Whisper-LICENSE.txt",
+    "resources/config.template.json",
+    "resources/large-v3-turbo.zlib",
+    "resources/mel_filters.npz",
+    "resources/model_manifest.json",
+    "resources/requirements-build.lock.txt",
+    "resources/requirements-build.txt",
+    "resources/requirements-openvino.lock.txt",
+    "resources/requirements-openvino.txt",
+    "resources/requirements.lock.txt",
+    "resources/requirements.txt",
+    "resources/small.en.zlib",
+)
 APP_FOLDER_NAME = "OfflineMeetingTranscriber"
 TEXT_SUFFIXES = {".py", ".txt", ".json", ".md", ".toml", ".cfg", ".ini"}
 
 
 def _iter_payload_files(root: Path = PROJECT_ROOT) -> list[Path]:
-    files: list[Path] = []
     for folder_name in PAYLOAD_DIRS:
         folder = root / folder_name
-        for path in sorted(folder.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-                files.append(path)
+        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+            raise RuntimeError(f"Invalid payload directory: {folder}")
+        for path in folder.iterdir():
+            if path.is_symlink() or path.is_junction():
+                raise RuntimeError(f"Linked payload path: {path}")
+            if path.name == "__pycache__" or path.suffix == ".pyc":
+                continue
+            if path.relative_to(root).as_posix() not in PAYLOAD_FILES:
+                raise RuntimeError(f"Unexpected payload entry: {path}")
+    files = [root / name for name in PAYLOAD_FILES]
+    for path in files:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise RuntimeError(f"Expected a regular payload file: {path}")
     return files
 
 
@@ -53,18 +96,32 @@ def encode_payload(payload: dict[str, object]) -> tuple[str, str]:
 
 
 def render_launcher(payload: dict[str, object], app_folder_name: str = APP_FOLDER_NAME) -> str:
+    if set(payload["files"]) != set(PAYLOAD_FILES):
+        raise RuntimeError("Payload differs from the release manifest.")
     encoded, digest = encode_payload(payload)
-    return f'''#! python3.13
-from __future__ import annotations
+    return f'''#! python3.13 -I
+import sys
+
+# A direct python[w].exe invocation ignores the shebang. Restart before
+# importing anything from the script directory, user site or PYTHONPATH.
+if __name__ == "__main__" and not sys.flags.isolated:
+    command = [sys.executable, "-I", __file__, *sys.argv[1:]]
+    if sys.platform == "win32":
+        sys.path[:] = [sys.base_prefix + "/Lib", sys.base_prefix + "/DLLs"]
+        import subprocess
+
+        raise SystemExit(subprocess.call(command))
+    import posix
+
+    posix.execv(sys.executable, command)
 
 import argparse
 import base64
 import hashlib
 import json
 import os
-import sys
 import zlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 APP_FOLDER_NAME = "{app_folder_name}"
@@ -75,14 +132,15 @@ PAYLOAD_B64 = """
 """.strip()
 
 
-def default_install_root(launcher_path: Path) -> Path:
-    folder = launcher_path.resolve().parent
-    if folder.name.lower() == APP_FOLDER_NAME.lower():
-        return folder
-    return folder / APP_FOLDER_NAME
+def default_install_root() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / "AppData" / "Local"
+    if not base.is_absolute() or base.drive.startswith("\\\\\\\\"):
+        raise RuntimeError("A private local installation directory is required.")
+    return base / APP_FOLDER_NAME
 
 
-def decode_payload() -> dict[str, object]:
+def decode_payload() -> "dict[str, object]":
     compressed = base64.b64decode(PAYLOAD_B64.encode("ascii"))
     actual = hashlib.sha256(compressed).hexdigest()
     if actual != PAYLOAD_SHA256:
@@ -92,7 +150,7 @@ def decode_payload() -> dict[str, object]:
 
 def safe_payload_target(root: Path, rel_path: str) -> Path:
     relative = Path(rel_path)
-    if relative.is_absolute() or relative.drive or ".." in relative.parts:
+    if relative.is_absolute() or PureWindowsPath(rel_path).anchor or ".." in PureWindowsPath(rel_path).parts:
         raise RuntimeError(f"Unsafe payload path: {{rel_path}}")
     target = (root / relative).resolve()
     if not target.is_relative_to(root.resolve()):
@@ -123,8 +181,10 @@ def ensure_runtime_folders(root: Path) -> None:
 
 
 def initialize_app(root: Path) -> Path:
+    if root.is_symlink() or root.is_junction():
+        raise RuntimeError("The installation folder cannot be a link.")
     root = root.resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = decode_payload()
     files = payload.get("files", {{}})
     if not isinstance(files, dict):
@@ -138,7 +198,7 @@ def initialize_app(root: Path) -> Path:
     return root
 
 
-def wrong_python_message() -> str | None:
+def wrong_python_message() -> "str | None":
     """The locked wheels only install on one 64-bit Python version, so refuse any other before extracting."""
     if sys.version_info[:2] == REQUIRED_PYTHON and sys.maxsize > 2**32:
         return None
@@ -164,7 +224,7 @@ def show_error(title: str, message: str) -> None:
         print(message, file=sys.stderr)
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: "list[str]") -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--init-only", action="store_true")
     parser.add_argument("--setup", action="store_true", help="Open the speech model picker again")
@@ -172,19 +232,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: "list[str] | None" = None) -> int:
     args = parse_args(list(sys.argv[1:] if argv is None else argv))
     message = wrong_python_message()
     if message:
         show_error("Python version not supported", message)
         return 1
-    launcher_path = Path(__file__).resolve()
-    install_root = Path(args.install_root).expanduser() if args.install_root else default_install_root(launcher_path)
+    install_root = Path(args.install_root).expanduser() if args.install_root else default_install_root()
     install_root = initialize_app(install_root)
 
     os.environ["LOCAL_WHISPER_APP_ROOT"] = str(install_root)
     os.environ["LOCAL_WHISPER_SOURCE_ROOT"] = str(install_root)
-    os.environ["LOCAL_WHISPER_LOG_ROOT"] = str(launcher_path.parent)
+    os.environ["LOCAL_WHISPER_LOG_ROOT"] = str(install_root)
 
     app_dir = str(install_root / "app")
     if app_dir not in sys.path:
@@ -194,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         print(install_root)
         return 0
 
+    os.chdir(install_root)
     from bootstrap_launcher import run_bootstrap
 
     return run_bootstrap(show_setup=args.setup)

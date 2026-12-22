@@ -1,4 +1,3 @@
-import _winapi
 import hashlib
 import json
 import os
@@ -49,7 +48,15 @@ class ManagedModelTests(unittest.TestCase):
         self.resources = self.root / "resources"
         self.resources.mkdir()
         entry = {"revision": REVISION, "files": {name: hashlib.sha256(data).hexdigest() for name, data in FILES.items()}}
-        manifest = {CPU_REPO: entry, GPU_REPO: entry}
+        gpu_files = {}
+        for name in transcriber_engine.OPENVINO_REQUIRED_MODEL_FILES:
+            (self.gpu_model / name).write_bytes(b"ir")
+            gpu_files[name] = hashlib.sha256(b"ir").hexdigest()
+        manifest = {
+            CPU_REPO: entry,
+            GPU_REPO: {"revision": REVISION, "files": gpu_files},
+            SETUP_MODEL_REPOS["openai-turbo"]: {**entry, "vulkan_sha256": "b" * 64},
+        }
         (self.resources / "model_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         for patcher in (
             patch.object(model_integrity, "default_resources_dir", return_value=self.resources),
@@ -133,6 +140,10 @@ class ManagedModelTests(unittest.TestCase):
 
     def junction_to(self, target: Path) -> Path:
         """Replace the default CPU folder with a junction to target, as a writer to the models folder could."""
+        if os.name != "nt":
+            self.skipTest("Junctions need Windows.")
+        import _winapi
+
         if not hasattr(_winapi, "CreateJunction"):
             self.skipTest("Junctions need Windows.")
         for name in FILES:
@@ -189,6 +200,163 @@ class ManagedModelTests(unittest.TestCase):
             load_whisper_model(config)
             self.assertEqual(verify.call_count, 2)
         self.assertEqual(len(calls), 2)
+
+    def test_mixed_folders_cannot_load_another_backend(self):
+        write_model_source(self.model, CPU_REPO, REVISION)
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        for name in transcriber_engine.OPENVINO_REQUIRED_MODEL_FILES:
+            (self.model / name).write_bytes(b"ir")
+        calls = []
+        with (
+            self.fake_whisper(calls),
+            patch.object(transcriber_engine, "OpenVinoWhisperModel") as intel,
+            patch("vulkan_model.VulkanModel") as vulkan,
+        ):
+            for folder, device in (
+                (self.gpu_model, "cpu"),
+                (self.gpu_model, "cuda"),
+                (self.gpu_model, "vulkan"),
+                (self.model, " OpenVINO:CPU "),
+            ):
+                config = EngineConfig(whisper_model_dir=str(folder), device=device)
+                with self.subTest(device=device), self.assertRaises(ModelIntegrityError):
+                    load_whisper_model(config)
+                self.assertFalse(transcriber_engine.whisper_model_is_loaded(config))
+                self.assertIsNone(verified_model_repo(config))
+                self.assertTrue((folder / MODEL_SOURCE_FILE).is_file())
+            intel.assert_not_called()
+            vulkan.assert_not_called()
+            self.assertEqual(calls, [])
+
+            approved = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+            load_whisper_model(approved)
+            intel.assert_called_once()
+            self.assertEqual(verified_model_repo(approved), GPU_REPO)
+            self.assertIsNone(verified_model_repo(EngineConfig(whisper_model_dir=str(self.gpu_model))))
+
+    def test_custom_cache_entry_cannot_bypass_managed_backend_check(self):
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="cpu")
+        calls = []
+        with self.fake_whisper(calls):
+            # Simulate a managed junction being pointed at an already loaded custom folder.
+            with patch.dict(os.environ, {"LOCAL_WHISPER_APP_ROOT": str(self.root / "other")}):
+                load_whisper_model(config)
+                self.assertIsNone(verified_model_repo(config))
+            self.assertFalse(transcriber_engine.whisper_model_is_loaded(config))
+            with self.assertRaisesRegex(ModelIntegrityError, "not approved"):
+                load_whisper_model(config)
+        self.assertEqual(len(calls), 1)
+
+    def test_openvino_rechecks_before_retrying_without_cache_or_on_cpu(self):
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+        encoder = self.gpu_model / "openvino_encoder_model.bin"
+        for failure in (OSError, RuntimeError):
+            with self.subTest(failure=failure):
+                write_model_source(self.gpu_model, GPU_REPO, REVISION)
+                encoder.write_bytes(b"ir")
+                calls = []
+
+                def pipeline(path, device, **kwargs):
+                    calls.append(device)
+                    if len(calls) == 1:
+                        encoder.write_bytes(b"changed")
+                        raise failure("GPU unavailable")
+                    return object()
+
+                module = SimpleNamespace(WhisperPipeline=pipeline)
+                with patch.dict(sys.modules, {"openvino_genai": module}), patch.object(
+                    transcriber_engine, "_openvino_cache_dir", return_value=self.root / "cache"
+                ):
+                    with self.assertRaisesRegex(ModelIntegrityError, "changed: openvino_encoder_model.bin"):
+                        load_whisper_model(config)
+                self.assertEqual(calls, ["GPU"])
+                self.assertFalse(transcriber_engine.whisper_model_is_loaded(config))
+                self.assertIsNone(verified_model_repo(config))
+
+    def test_managed_cache_is_private_and_bound_to_revision_device_and_runtime(self):
+        local = self.root / "private"
+        local.mkdir()
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        (self.gpu_model / ".ov_cache").mkdir()
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+        module = SimpleNamespace(WhisperPipeline=lambda path, device, **kwargs: kwargs)
+        cache_dir = transcriber_engine._openvino_cache_dir
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), patch.dict(
+            sys.modules, {"openvino_genai": module}
+        ), patch("transcriber_engine.importlib.metadata.version", return_value="1") as version:
+            cache = Path(load_whisper_model(config).pipeline["CACHE_DIR"])
+            self.assertTrue(cache.is_dir() and cache.is_relative_to(local))
+            self.assertEqual(cache, cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+            self.assertNotEqual(cache, cache_dir(str(self.gpu_model), GPU_REPO, "CPU"))
+            version.return_value = "2"
+            self.assertNotEqual(cache, cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+            version.return_value = "1"
+            with patch("transcriber_engine.manifest_entry", return_value={"revision": "other"}):
+                self.assertNotEqual(cache, cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(self.gpu_model)}):
+                self.assertIsNone(cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+            with patch.object(Path, "is_junction", return_value=True):
+                self.assertIsNone(cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+
+    def test_openvino_cpu_fallback_keeps_the_verified_model(self):
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+        calls = []
+
+        def pipeline(path, device, **kwargs):
+            calls.append(device)
+            if device == "GPU":
+                raise RuntimeError("GPU unavailable")
+            return object()
+
+        with patch.dict(sys.modules, {"openvino_genai": SimpleNamespace(WhisperPipeline=pipeline)}):
+            model = load_whisper_model(config)
+        self.assertEqual(calls, ["GPU", "CPU"])
+        self.assertEqual(model.device, "CPU")
+        self.assertEqual(verified_model_repo(config), GPU_REPO)
+
+    def test_openvino_manifest_must_cover_the_required_files(self):
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        manifest = model_integrity.load_model_manifest()
+        del manifest[GPU_REPO]["files"]["openvino_encoder_model.bin"]
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+        with (
+            patch.object(model_integrity, "load_model_manifest", return_value=manifest),
+            patch.object(transcriber_engine, "OpenVinoWhisperModel") as intel,
+            self.assertRaisesRegex(ModelIntegrityError, "openvino_encoder_model.bin"),
+        ):
+            load_whisper_model(config)
+        intel.assert_not_called()
+
+    def test_unlisted_alternate_vocabulary_is_not_loaded(self):
+        write_model_source(self.model, CPU_REPO, REVISION)
+        (self.model / "vocabulary.txt").write_bytes(b"extra")
+        calls = []
+        with self.fake_whisper(calls), self.assertRaisesRegex(ModelIntegrityError, "vocabulary.txt"):
+            load_whisper_model(EngineConfig(whisper_model_dir=str(self.model)))
+        self.assertEqual(calls, [])
+
+    def test_vulkan_rechecks_cpu_files_before_delayed_fallback(self):
+        folder = self.root / "models" / "openai-turbo"
+        repo = SETUP_MODEL_REPOS["openai-turbo"]
+        write_model(folder)
+        write_model_source(folder, repo, REVISION)
+        config = EngineConfig(whisper_model_dir=str(folder), device="vulkan")
+        calls = []
+        with self.fake_whisper(calls), patch("vulkan_model.VulkanModel") as vulkan:
+            load_whisper_model(config)
+            self.assertEqual(verified_model_repo(config), repo)
+            load_cpu = vulkan.call_args.args[2]
+            load_cpu()
+            self.assertEqual(len(calls), 1)
+            with patch.object(model_integrity, "managed_model_repo", return_value=None):
+                with self.assertRaisesRegex(ModelIntegrityError, "changed before CPU fallback"):
+                    load_cpu()
+            (folder / "model.bin").write_bytes(b"changed")
+            with self.assertRaisesRegex(ModelIntegrityError, "changed: model.bin"):
+                load_cpu()
+            self.assertEqual(len(calls), 1)
 
     def test_tampered_model_is_never_constructed(self):
         write_model_source(self.model, CPU_REPO, REVISION)

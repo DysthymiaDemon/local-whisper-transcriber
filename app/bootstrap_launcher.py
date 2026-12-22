@@ -210,6 +210,7 @@ class ModelDownloadSpec:
     repo_id: str
     target_subdir: str
     approx_size: str = ""
+    # Used by packaging/lock_models.py only. Setup takes the exact file list from the resulting manifest.
     allow_patterns: tuple[str, ...] | None = None
     vulkan: bool = False
 
@@ -333,7 +334,7 @@ def setup_install_summary(package_root: Path | None = None) -> str:
         "Python packages to install locally:\n"
         f"{package_lines}\n\n"
         "Install location:\n"
-        "- App files, config, models, transcripts: folder beside this launcher\n"
+        f"- App files, config, models and transcripts are in {application_root()}\n"
         "- Python dependencies: app runtime folder"
     )
 
@@ -545,6 +546,7 @@ def pip_requirement_paths(root: Path, package_root: Path | None = None) -> list[
 def pip_install_command(root: Path, package_root: Path | None = None) -> list[str]:
     cmd = [
         sys.executable,
+        "-I",
         str(Path(__file__).with_name("setup_pip.py")),
         "install",
         "--no-input",
@@ -1260,17 +1262,13 @@ for label, minimum in minimum_versions.items():
 print(json.dumps(missing))
 sys.exit(1 if missing else 0)
 """
-    env = os.environ.copy()
-    existing_pythonpath = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(package_path) if not existing_pythonpath else str(package_path) + os.pathsep + existing_pythonpath
     result = subprocess.run(
-        [sys.executable, "-c", probe],
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1])\n" + probe, str(package_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=env,
         check=False,
     )
     # The probe exits 0 (all present) or 1 (some missing). Anything else, or no JSON, means the
@@ -1537,7 +1535,7 @@ def setup_error_card_message(message: str) -> str:
     if "CERTIFICATE_VERIFY_FAILED" in message.upper():
         return (
             "Your corporate network is intercepting HTTPS, so the model download certificate cannot be verified.\n\n"
-            "Fix: export your proxy/root CA certificate, save it as company-ca.pem beside the launcher, "
+            "Save your IT-approved proxy certificate as company-ca.pem in the installation folder, "
             "then click Retry this step."
         )
     for line in message.splitlines():
@@ -1820,8 +1818,20 @@ def clear_stale_model_rollback(spec: ModelDownloadSpec, target: Path) -> None:
         )
 
 
-def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | None = None,
-                                spec: ModelDownloadSpec | None = None) -> None:
+def _copy_approved_files(staging: Path, target: Path, names: Iterable[str]) -> None:
+    """Copy only regular files from one approved directory, without importing staging metadata."""
+    if staging.is_symlink() or staging.is_junction():
+        raise RuntimeError(f"Unexpected link in model staging: {staging}")
+    target.mkdir()
+    for name in names:
+        source = staging / name
+        if Path(name).name != name or not stat.S_ISREG(source.lstat().st_mode):
+            raise RuntimeError(f"Expected a regular model file: {name}")
+        shutil.copyfile(source, target / name)
+
+
+def copy_staged_model_to_target(staging: Path, target: Path, spec: ModelDownloadSpec) -> None:
+    entry = model_manifest_entry(spec.repo_id)
     rollback = model_rollback_path(target)
     if rollback.exists():
         raise RuntimeError(f"Model rollback folder already exists: {rollback}")
@@ -1830,17 +1840,18 @@ def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | N
     if had_target:
         target.replace(rollback)
     try:
-        shutil.copytree(staging, target, ignore=shutil.ignore_patterns(".cache"))
-        guide_text = MODEL_GUIDES.get(model_name or "")
+        _copy_approved_files(staging, target, entry["files"])
+        if spec.vulkan:
+            _copy_approved_files(staging / "vulkan", target / "vulkan", (*vulkan_assets.LIBRARIES, "ggml.bin"))
+        guide_text = MODEL_GUIDES.get(spec.name)
         if guide_text:
             (target / "README_MODEL_FILES.txt").write_text(guide_text, encoding="utf-8")
-        if model_name and not _model_folder_ready_at(target, model_name):
+        if not _model_folder_ready_at(target, spec.name):
             raise RuntimeError(f"Copied model failed validation in {target}")
-        if spec is not None:
-            problems = verify_install_files(target, spec)
-            if problems:
-                raise RuntimeError(f"Installed model failed verification: {problems[:5]}")
-            write_model_source(target, spec.repo_id, model_manifest_entry(spec.repo_id)["revision"])
+        problems = verify_install_files(target, spec)
+        if problems:
+            raise RuntimeError(f"Installed model failed verification: {problems[:5]}")
+        write_model_source(target, spec.repo_id, entry["revision"])
     except BaseException:
         if target.exists():
             shutil.rmtree(target)
@@ -1922,18 +1933,18 @@ def download_snapshot_with_progress(
 
     def worker() -> None:
         try:
+            entry = model_manifest_entry(spec.repo_id)
             kwargs: dict[str, Any] = {
                 "repo_id": spec.repo_id,
                 # Pinned commit from resources/model_manifest.json, never the moving main branch.
-                "revision": model_manifest_entry(spec.repo_id)["revision"],
+                "revision": entry["revision"],
+                "allow_patterns": list(entry["files"]),
                 "local_dir": str(staging),
                 "local_files_only": False,
                 "force_download": True,
                 # Public models only: never send a cached Hugging Face token from this laptop.
                 "token": False,
             }
-            if spec.allow_patterns:
-                kwargs["allow_patterns"] = list(spec.allow_patterns)
             if byte_bar_class is not None:
                 kwargs["tqdm_class"] = byte_bar_class
             checkpoint()
@@ -2112,7 +2123,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
             )
         # Finish the replace/rollback transaction as a unit once it starts.
         checkpoint()
-        copy_staged_model_to_target(staging, target, spec.name, spec)
+        copy_staged_model_to_target(staging, target, spec)
         if direct:
             shutil.rmtree(staging, ignore_errors=True)
         downloaded.append(spec.name)

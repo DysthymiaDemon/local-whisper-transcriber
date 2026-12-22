@@ -132,6 +132,62 @@ class ModelDigestTests(unittest.TestCase):
         self.assertEqual(calls[0]["revision"], manifest[spec.repo_id]["revision"])
         self.assertEqual(kept, "Systran/faster-whisper-small.en")
 
+    def test_snapshot_installs_only_manifest_files_and_local_metadata(self):
+        import hashlib
+
+        setup = bootstrap_launcher_module
+        for spec in DEFAULT_MODEL_DOWNLOADS + setup.OPENVINO_MODEL_DOWNLOADS:
+            with self.subTest(model=spec.name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                entry = setup.model_manifest_entry(spec.repo_id)
+                files = {name: b"model" for name in entry["files"]}
+                if spec.name == "openvino-whisper":
+                    files["config.json"] = json.dumps(setup.OPENVINO_MODEL_CONFIG_SIGNATURE).encode()
+                entry["files"] = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+                def fake_download(**kwargs):
+                    self.assertCountEqual(kwargs["allow_patterns"], files)
+                    staging = Path(kwargs["local_dir"])
+                    for name, data in files.items():
+                        (staging / name).write_bytes(data)
+                    (staging / ".ov_cache").mkdir()
+                    (staging / ".ov_cache" / "foreign.blob").write_bytes(b"extra")
+                    for extra in ("vocabulary.txt", "extra.bin", "MODEL_SOURCE.json", "README_MODEL_FILES.txt"):
+                        (staging / extra).write_bytes(b"extra")
+                    return str(staging)
+
+                with patch.object(setup, "active_model_downloads", return_value=[spec]), \
+                     patch.object(setup, "fetch_model_repo_size", return_value=None), \
+                     patch.object(setup, "model_manifest_entry", return_value=entry), \
+                     patch.object(setup, "verify_model_digests", REAL_VERIFY_MODEL_DIGESTS):
+                    download_default_models(root, lambda event: None, downloader=fake_download)
+                target = root / spec.target_subdir
+                self.assertEqual({p.name for p in target.iterdir()},
+                                 set(files) | {"MODEL_SOURCE.json", "README_MODEL_FILES.txt"})
+                self.assertEqual(setup.read_model_source_details(target), (spec.repo_id, entry["revision"]))
+                self.assertEqual((target / "README_MODEL_FILES.txt").read_text(), setup.MODEL_GUIDES[spec.name])
+
+    def test_staged_link_is_refused_and_previous_model_is_restored(self):
+        setup = bootstrap_launcher_module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = DEFAULT_MODEL_DOWNLOADS[0]
+            target = root / spec.target_subdir
+            target.mkdir(parents=True)
+            (target / "previous").write_text("preserved")
+            staging = root / "staging"
+            write_fake_faster_whisper(staging)
+            model = staging / "model.bin"
+            model.rename(root / "external")
+            try:
+                model.symlink_to(root / "external")
+            except OSError as exc:
+                self.skipTest(f"Cannot create symlinks: {exc}")
+            with self.assertRaisesRegex(RuntimeError, "regular model file"):
+                setup.copy_staged_model_to_target(staging, target, spec)
+            self.assertEqual((target / "previous").read_text(), "preserved")
+            self.assertFalse((target / "model.bin").exists())
+
     def test_verified_download_records_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -267,6 +323,9 @@ def intel_backend():
 
 
 def write_complete_openvino_ir(folder: Path, content: str = "model") -> None:
+    spec = bootstrap_launcher_module.OPENVINO_MODEL_DOWNLOADS[0]
+    for name in bootstrap_launcher_module.model_manifest_entry(spec.repo_id)["files"]:
+        (folder / name).touch()
     for stem in ("encoder_model", "decoder_model", "tokenizer", "detokenizer"):
         (folder / f"openvino_{stem}.xml").write_text(f"{content} xml", encoding="utf-8")
         (folder / f"openvino_{stem}.bin").write_bytes(f"{content} weights".encode())
@@ -275,7 +334,7 @@ def write_complete_openvino_ir(folder: Path, content: str = "model") -> None:
 def write_fake_faster_whisper(folder):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.json"):
+    for name in bootstrap_launcher_module.model_manifest_entry(DEFAULT_MODEL_DOWNLOADS[0].repo_id)["files"]:
         (folder / name).write_bytes(b"model")
 
 
@@ -301,7 +360,7 @@ class ModelUpgradeTests(unittest.TestCase):
             source = read_model_source(root / "models" / "faster-whisper")
 
         self.assertIs(calls[0]["token"], False)
-        self.assertIn("vocabulary.*", calls[0]["allow_patterns"])
+        self.assertIn("vocabulary.json", calls[0]["allow_patterns"])
         self.assertEqual(source, "distil-whisper/distil-large-v3.5-ct2")
 
     def test_older_complete_default_model_is_ready_but_offers_upgrade(self):
@@ -598,7 +657,7 @@ class BootstrapLauncherTests(unittest.TestCase):
 
         self.assertIn(f"Publisher: {APP_PUBLISHER}", summary)
         self.assertIn("Allow about 4.3 GB during setup, including temporary files.", summary)
-        self.assertIn("distil-whisper/distil-large-v3.5-ct2 -> models\\faster-whisper", summary)
+        self.assertIn(f"distil-whisper/distil-large-v3.5-ct2 -> {Path('models') / 'faster-whisper'}", summary)
         self.assertNotIn("speechbrain", summary)
         self.assertEqual(packages, ["alpha==1.0", "beta>=2.0"])
         self.assertIn("- alpha==1.0", summary)
@@ -1103,6 +1162,7 @@ class BootstrapLauncherTests(unittest.TestCase):
 
             self.assertEqual(result.code, 0)
             self.assertIn("--target", captured["cmd"])
+            self.assertEqual(captured["cmd"][1], "-I")
             self.assertIn(str(root / ".runtime" / "site-packages"), captured["cmd"])
             self.assertNotIn("venv", captured["cmd"])
             for flag in ("--require-hashes", "--only-binary=:all:", "--no-deps"):
@@ -1652,11 +1712,8 @@ class BootstrapLauncherTests(unittest.TestCase):
                 )
                 return str(staging)
 
-            def failing_copytree(source, destination, **kwargs):
-                del source, kwargs
-                destination = Path(destination)
-                destination.mkdir(parents=True, exist_ok=True)
-                (destination / "config.json").write_text('{"decoder_layers": 4}', encoding="utf-8")
+            def failing_copy(source, destination):
+                destination.write_bytes(b"partial")
                 raise OSError("simulated copy failure")
 
             with intel_backend():
@@ -1670,8 +1727,8 @@ class BootstrapLauncherTests(unittest.TestCase):
                     return_value=None,
                 ), patch.object(
                     bootstrap_launcher_module.shutil,
-                    "copytree",
-                    side_effect=failing_copytree,
+                    "copyfile",
+                    side_effect=failing_copy,
                 ):
                     with self.assertRaisesRegex(OSError, "simulated copy failure"):
                         download_default_models(root, lambda event: None, downloader=fake_download)
@@ -1713,15 +1770,11 @@ class BootstrapLauncherTests(unittest.TestCase):
                 )
                 return str(staging)
 
-            def corrupting_copytree(source, destination, **kwargs):
-                del kwargs
-                source = Path(source)
-                destination = Path(destination)
-                destination.mkdir(parents=True)
-                for source_file in source.iterdir():
-                    if source_file.name != "openvino_detokenizer.bin":
-                        (destination / source_file.name).write_bytes(source_file.read_bytes())
-                return destination
+            copy_file = bootstrap_launcher_module.shutil.copyfile
+
+            def incomplete_copy(source, destination):
+                if source.name != "openvino_detokenizer.bin":
+                    copy_file(source, destination)
 
             with intel_backend():
                 with patch.object(
@@ -1734,8 +1787,8 @@ class BootstrapLauncherTests(unittest.TestCase):
                     return_value=None,
                 ), patch.object(
                     bootstrap_launcher_module.shutil,
-                    "copytree",
-                    side_effect=corrupting_copytree,
+                    "copyfile",
+                    side_effect=incomplete_copy,
                 ):
                     with self.assertRaisesRegex(RuntimeError, "failed validation"):
                         download_default_models(root, lambda event: None, downloader=fake_download)

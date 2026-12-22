@@ -23,11 +23,11 @@ On the laptop, install the wheels into the app's private package folder. This is
 ```bat
 py -3.13 -m pip install --no-index --find-links wheelhouse ^
   --require-hashes --only-binary=:all: --no-deps ^
-  --target "%LOCALAPPDATA%\OfflineMeetingTranscriberRuntime\site-packages" ^
+  --target "%LOCALAPPDATA%\OfflineMeetingTranscriber\.runtime\site-packages" ^
   -r .\resources\requirements.lock.txt
 ```
 
-If the install folder is not inside OneDrive, use `OfflineMeetingTranscriber\.runtime\site-packages` as the target instead.
+The launcher now defaults to `%LOCALAPPDATA%\OfflineMeetingTranscriber`. For an explicit installation inside OneDrive, use `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntime\site-packages` as the target.
 
 ## 3. Download the speech model on an internet-connected machine
 
@@ -61,16 +61,16 @@ py -3.13 -m pip install huggingface_hub
 hf download distil-whisper/distil-large-v3.5-ct2 ^
   --revision 9793ccc07920e0f830e1dba0343efcdf0ef8c903 ^
   --local-dir faster-whisper ^
-  --include "model.bin" "config.json" "tokenizer.json" "vocabulary.*" "preprocessor_config.json"
+  --include "model.bin" "config.json" "tokenizer.json" "vocabulary.json" "preprocessor_config.json"
 ```
 
 Copy the `faster-whisper` folder to the laptop:
 
 ```text
-<install folder>\OfflineMeetingTranscriber\models\faster-whisper
+%LOCALAPPDATA%\OfflineMeetingTranscriber\models\faster-whisper
 ```
 
-The folder must contain `model.bin`, `config.json`, `tokenizer.json`, `vocabulary.json` (or `vocabulary.txt`) and `preprocessor_config.json`. The app will not load a folder with missing files.
+Copy only the five files listed above. The managed Distil model requires `vocabulary.json` and rejects an extra `vocabulary.txt`.
 
 Add a `MODEL_SOURCE.json` file so setup does not offer to download the model again:
 

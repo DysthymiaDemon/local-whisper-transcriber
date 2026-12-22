@@ -129,6 +129,19 @@ class FileGuiTests(unittest.TestCase):
         self.window.advanced_toggle.setChecked(True)
         self.assertFalse(self.window.advanced_panel.isHidden())
 
+    def test_default_microphone_prefers_windows_wasapi_without_changing_a_saved_choice(self):
+        sound = MagicMock()
+        sound.query_hostapis.return_value = [{"name": "MME"}, {"name": "Windows WASAPI", "default_input_device": 1}]
+        sound.query_devices.return_value = [
+            {"name": "Generic", "hostapi": 0, "max_input_channels": 1},
+            {"name": "Headset", "hostapi": 1, "max_input_channels": 1},
+        ]
+        with patch.dict(sys.modules, {"sounddevice": sound}), patch.object(gui, "list_output_devices", return_value=[]):
+            for saved, expected in ((None, 1), (0, 0)):
+                with patch.object(gui, "INPUT_DEVICE", saved):
+                    self.window._load_devices()
+                    self.assertEqual(self.window._read_config().input_device, expected)
+
     def test_saved_microphone_is_restored(self):
         devices = [{"index": 3, "name": "Headset", "default_samplerate": 48000, "hostapi": "WASAPI"}]
         with patch.object(gui, "INPUT_DEVICE", 3), patch.object(gui, "list_input_devices", return_value=devices), patch.object(
@@ -136,6 +149,31 @@ class FileGuiTests(unittest.TestCase):
         ):
             self.window._load_devices()
         self.assertEqual(self.window.device_combo.currentData(), 3)
+
+    def test_same_name_output_selection_and_restore_use_endpoint_ids(self):
+        outputs = [{"id": "A", "name": "USB"}, {"id": "B", "name": "USB"}]
+        combo = self.window.system_device_combo
+        with patch.object(gui, "list_output_devices", return_value=outputs), patch.object(gui, "SYSTEM_DEVICE", "B"):
+            self.window._load_devices()
+            self.assertNotEqual(combo.itemText(1), combo.itemText(2))
+            self.assertEqual(self.window._read_config().loopback_id, "B")
+            combo.setCurrentIndex(1)
+            self.assertEqual(self.window._read_config().loopback_id, "A")
+            outputs.reverse()
+            self.window._load_devices()
+            self.assertEqual(self.window._read_config().loopback_id, "B")
+            outputs.pop(0)
+            self.window._load_devices()
+            self.assertEqual(self.window._read_config().loopback_id, "")
+            combo.setCurrentIndex(0)
+            self.assertIsNone(self.window._read_config().loopback_id)
+            outputs.clear()
+            with patch.object(gui, "CAPTURE_MODE", gui.CAPTURE_MODE_MIXED):
+                self.window._load_devices()
+            config = self.window._read_config()
+            self.assertEqual(config.capture_mode, gui.CAPTURE_MODE_MIXED)
+            self.assertEqual(config.loopback_id, "")
+            self.assertTrue(any("Choose a system output" in error for error in config.validate()))
 
     def test_each_recording_gets_its_own_transcript_file(self):
         from datetime import datetime

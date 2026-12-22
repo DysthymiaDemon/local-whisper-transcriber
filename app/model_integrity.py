@@ -25,6 +25,25 @@ SETUP_MODEL_REPOS = {
     "openvino-whisper": "OpenVINO/whisper-large-v3-turbo-int8-ov",
 }
 
+MODEL_BACKENDS = {
+    SETUP_MODEL_REPOS["openai-turbo"]: {"ctranslate2", "vulkan"},
+    SETUP_MODEL_REPOS["openai-small-en"]: {"ctranslate2", "vulkan"},
+    SETUP_MODEL_REPOS["faster-whisper"]: {"ctranslate2"},
+    SETUP_MODEL_REPOS["openvino-whisper"]: {"openvino"},
+}
+FASTER_WHISPER_REQUIRED_MODEL_FILES = ("model.bin", "config.json", "tokenizer.json")
+FASTER_WHISPER_VOCABULARY_FILES = ("vocabulary.txt", "vocabulary.json")
+OPENVINO_REQUIRED_MODEL_FILES = (
+    "openvino_encoder_model.xml",
+    "openvino_encoder_model.bin",
+    "openvino_decoder_model.xml",
+    "openvino_decoder_model.bin",
+    "openvino_tokenizer.xml",
+    "openvino_tokenizer.bin",
+    "openvino_detokenizer.xml",
+    "openvino_detokenizer.bin",
+)
+
 
 class ModelIntegrityError(RuntimeError):
     """A setup-managed model folder no longer matches the approved file digests."""
@@ -120,15 +139,43 @@ def managed_model_repo(folder: Path | str, app_root: Path | None = None) -> str 
     return None
 
 
+def _check_backend(folder: Path, repo_id: str, entry: dict[str, Any], backend: str) -> None:
+    if backend not in MODEL_BACKENDS.get(repo_id, ()):
+        raise ModelIntegrityError(f"{repo_id} is not approved for {backend}. Choose a matching model folder.")
+
+    # Vulkan checks its conversion in the worker and needs a verified CPU model for fallback.
+    if backend == "vulkan" and not entry.get("vulkan_sha256"):
+        raise ModelIntegrityError(f"No approved Vulkan conversion for {repo_id}.")
+    files = entry["files"]
+    if backend == "openvino":
+        required = set(OPENVINO_REQUIRED_MODEL_FILES)
+    else:
+        required = set(FASTER_WHISPER_REQUIRED_MODEL_FILES)
+        # Either vocabulary can be selected. Check every variant present in the folder.
+        required.update(name for name in FASTER_WHISPER_VOCABULARY_FILES if (folder / name).is_file())
+        if not any(name in files for name in FASTER_WHISPER_VOCABULARY_FILES):
+            raise ModelIntegrityError(f"No approved vocabulary for {repo_id}.")
+    if (folder / "preprocessor_config.json").is_file():
+        required.add("preprocessor_config.json")
+    missing = required.difference(files)
+    if missing:
+        raise ModelIntegrityError(f"No approved {backend} digest for {', '.join(sorted(missing))}.")
+
+
 def verify_managed_model(
-    folder: Path | str, resources_dir: Path | None = None, app_root: Path | None = None
+    folder: Path | str,
+    resources_dir: Path | None = None,
+    app_root: Path | None = None,
+    *,
+    backend: str | None = None,
 ) -> str | None:
     """Re-check a setup-managed model folder before it is loaded.
 
     Returns the approved repo id when every file matches, or None for a custom folder chosen under Advanced,
     which is not checked. Raises ModelIntegrityError when a setup folder has no marker for its approved model and
     revision, or its files differ from the approved digests. The marker only confirms what setup wrote; the
-    expected model comes from the folder's location.
+    expected model comes from the folder's location. Loaders supply the backend so its required inputs
+    must also be covered by that model's manifest.
     """
     repo_id = managed_model_repo(folder, app_root)
     if repo_id is None:
@@ -143,6 +190,8 @@ def verify_managed_model(
             "unreadable or names another model or revision), so it was not loaded. Close and reopen the app: "
             "setup will download the approved model again."
         )
+    if backend is not None:
+        _check_backend(Path(folder), repo_id, entry, backend)
     problems = verify_files(Path(folder), entry)
     if problems:
         # Setup only reads the marker at launch, so drop it: a default folder without one is offered for repair.

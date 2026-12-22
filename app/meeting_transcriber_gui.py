@@ -24,7 +24,6 @@ from transcriber_engine import (
     CAPTURE_MODE_MIC,
     CAPTURE_MODE_MIXED,
     list_input_devices,
-    default_wasapi_output_device,
     list_output_devices,
     preload_whisper_model,
     rms_to_meter_percent,
@@ -42,7 +41,7 @@ CHUNK_SECONDS = PORTABLE_DEFAULTS.chunk_seconds
 OVERLAP_SECONDS = PORTABLE_DEFAULTS.overlap_seconds
 CAPTURE_MODE = PORTABLE_DEFAULTS.capture_mode
 INPUT_DEVICE = PORTABLE_DEFAULTS.input_device
-SYSTEM_DEVICE = PORTABLE_DEFAULTS.system_device_index
+SYSTEM_DEVICE = PORTABLE_DEFAULTS.loopback_id
 ALLOW_MIXED_FALLBACK = PORTABLE_DEFAULTS.allow_mixed_fallback
 COMPUTE_TYPE = PORTABLE_DEFAULTS.compute_type
 DEVICE = PORTABLE_DEFAULTS.device
@@ -180,7 +179,7 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self.bridge = EngineSignalBridge()
         self.bridge.event.connect(self._handle_engine_event)
-        self._output_devices_by_index: dict[int, dict[str, Any]] = {}
+        self._has_outputs = False
         self._behind_seconds = 0.0
         self._spinner_index = 0
         self._spinner_frames = ["|", "/", "-", "\\"]
@@ -348,7 +347,6 @@ class MainWindow(QMainWindow):
         self.capture_mode_combo.addItem("System audio (loopback)", CAPTURE_MODE_LOOPBACK)
         self.capture_mode_combo.addItem("Mixed (mic + system)", CAPTURE_MODE_MIXED)
         self.capture_mode_combo.currentIndexChanged.connect(self._update_capture_controls)
-        self.system_device_combo.currentIndexChanged.connect(self._update_capture_controls)
         self.allow_fallback_checkbox = QCheckBox("Allow mixed fallback to single source")
         self.whisper_path = QLineEdit(WHISPER_MODEL_DIR)
         self.output_path = QLineEdit(OUTPUT_FILE)
@@ -579,7 +577,7 @@ class MainWindow(QMainWindow):
     def _load_devices(self) -> None:
         self.device_combo.clear()
         self.system_device_combo.clear()
-        self._output_devices_by_index = {}
+        self._has_outputs = False
         try:
             devices = list_input_devices()
         except Exception as exc:
@@ -596,17 +594,27 @@ class MainWindow(QMainWindow):
             self._append_log(f"Output device discovery failed: {exc}")
         # Records every playback device and follows plugging in or out (see loopback_speakers).
         self.system_device_combo.addItem("All outputs (headset, earphones or speakers)", None)
+        self._has_outputs = bool(output_devices)
+        names = [device["name"] for device in output_devices]
         for device in output_devices:
-            index = int(device["index"])
-            self._output_devices_by_index[index] = device
-            wasapi_suffix = " (WASAPI)" if device.get("wasapi") else ""
-            self.system_device_combo.addItem(f"{self._device_label(device)}{wasapi_suffix}", index)
-        self._set_capture_default_values()
+            label = device["name"]
+            if names.count(label) > 1:
+                label += f" ({device['id']})"
+            self.system_device_combo.addItem(label, device["id"])
+        default_mic = next((d["index"] for d in devices if d.get("default_wasapi")), None)
+        self._set_capture_default_values(default_mic)
         self._update_capture_controls()
 
-    def _set_capture_default_values(self) -> None:
-        self._set_combo_current_data(self.device_combo, INPUT_DEVICE)
-        self._set_combo_current_data(self.system_device_combo, SYSTEM_DEVICE)
+    def _set_capture_default_values(self, default_mic: int | None) -> None:
+        self._set_combo_current_data(self.device_combo, INPUT_DEVICE if INPUT_DEVICE is not None else default_mic)
+        if SYSTEM_DEVICE is not None:
+            combo = self.system_device_combo
+            index = combo.findData(SYSTEM_DEVICE)
+            if index < 1:
+                # Never let a missing endpoint or legacy index fall back to All outputs.
+                index = combo.count()
+                combo.addItem("Saved output unavailable. Choose an output", "")
+            combo.setCurrentIndex(index)
         self._set_combo_current_data(self.capture_mode_combo, CAPTURE_MODE)
         self.allow_fallback_checkbox.setChecked(bool(ALLOW_MIXED_FALLBACK))
 
@@ -620,7 +628,7 @@ class MainWindow(QMainWindow):
 
     def _update_capture_controls(self) -> None:
         mode = str(self.capture_mode_combo.currentData() or CAPTURE_MODE_MIC).strip().lower()
-        if not self._is_loopback_supported() and mode != CAPTURE_MODE_MIC:
+        if not self._has_outputs and SYSTEM_DEVICE is None and mode != CAPTURE_MODE_MIC:
             self.capture_mode_combo.blockSignals(True)
             self._set_combo_current_data(self.capture_mode_combo, CAPTURE_MODE_MIC)
             self.capture_mode_combo.blockSignals(False)
@@ -628,26 +636,7 @@ class MainWindow(QMainWindow):
             self._append_log("Loopback mode is unavailable because no WASAPI output device is detected.")
 
         self.system_device_combo.setEnabled(mode != CAPTURE_MODE_MIC)
-        if mode in (CAPTURE_MODE_LOOPBACK, CAPTURE_MODE_MIXED) and not self._is_selected_system_device_wasapi():
-            self.system_device_combo.setToolTip("Loopback and mixed modes require a WASAPI output device.")
-        else:
-            self.system_device_combo.setToolTip("")
-
         self.allow_fallback_checkbox.setEnabled(mode == CAPTURE_MODE_MIXED)
-
-    def _selected_system_device(self) -> int | None:
-        selected = self.system_device_combo.currentData()
-        return int(selected) if isinstance(selected, int) else None
-
-    def _is_loopback_supported(self) -> bool:
-        return any(bool(device.get("wasapi")) for device in self._output_devices_by_index.values())
-
-    def _is_selected_system_device_wasapi(self) -> bool:
-        device_index = self._selected_system_device()
-        if device_index is None:
-            # "All outputs" needs at least one WASAPI playback device, which Windows then reports as the default.
-            return default_wasapi_output_device() is not None
-        return bool(self._output_devices_by_index.get(device_index, {}).get("wasapi", False))
 
     def _read_config(self) -> EngineConfig:
         selected_mode = str(self.capture_mode_combo.currentData() or CAPTURE_MODE_MIC)
@@ -663,7 +652,7 @@ class MainWindow(QMainWindow):
             num_workers=int(NUM_WORKERS),
             input_device=self.device_combo.currentData(),
             capture_mode=selected_mode,
-            system_device_index=self.system_device_combo.currentData(),
+            system_device_id=self.system_device_combo.currentData() if self.system_device_combo.currentIndex() >= 0 else "",
             allow_mixed_fallback=self.allow_fallback_checkbox.isChecked(),
             language=LANGUAGE,
         )

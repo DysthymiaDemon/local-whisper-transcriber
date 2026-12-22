@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
+import importlib.metadata
 import os
 import queue
 import re
@@ -17,6 +19,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 
+from model_integrity import (
+    FASTER_WHISPER_REQUIRED_MODEL_FILES,
+    FASTER_WHISPER_VOCABULARY_FILES,
+    OPENVINO_REQUIRED_MODEL_FILES,
+    ModelIntegrityError,
+    load_model_manifest,
+    managed_model_repo,
+    manifest_entry,
+    verify_managed_model,
+)
+
 
 MIC_SILENCE_RMS_THRESHOLD = 0.0001
 DEFAULT_NOISE_FLOOR = 0.0008
@@ -30,18 +43,13 @@ CAPTURE_MODE_LOOPBACK = "loopback"
 CAPTURE_MODE_MIXED = "mixed"
 CAPTURE_SOURCES_MIC = "microphone"
 CAPTURE_SOURCES_LOOPBACK = "loopback"
-FASTER_WHISPER_REQUIRED_MODEL_FILES = ("model.bin", "config.json", "tokenizer.json")
-FASTER_WHISPER_VOCABULARY_FILES = ("vocabulary.txt", "vocabulary.json")
-OPENVINO_REQUIRED_MODEL_FILES = (
-    "openvino_encoder_model.xml",
-    "openvino_encoder_model.bin",
-    "openvino_decoder_model.xml",
-    "openvino_decoder_model.bin",
-    "openvino_tokenizer.xml",
-    "openvino_tokenizer.bin",
-    "openvino_detokenizer.xml",
-    "openvino_detokenizer.bin",
-)
+
+
+def _model_backend(device: str) -> str:
+    device = device.strip().lower()
+    if device.startswith("openvino"):
+        return "openvino"
+    return "vulkan" if device == "vulkan" else "ctranslate2"
 
 
 def faster_whisper_missing_files(folder: Path) -> list[str]:
@@ -176,27 +184,21 @@ def default_wasapi_output_device() -> Optional[int]:
     return None
 
 
-def loopback_speakers(sd: Any, device: Optional[int]) -> list[Any]:
-    """Playback devices to record system audio from, as soundcard speakers.
-
-    "Default output" (None) means every active playback device, so the meeting is heard whether it plays through
-    the headset, earphones or speakers, including a device the meeting app picked itself. Otherwise only the
-    chosen device, which is listed by its sounddevice WASAPI index and matched to soundcard by name. sounddevice
-    cannot capture loopback (its WasapiSettings has no loopback option), so system audio is recorded through
-    soundcard.
-    """
+def loopback_speakers(device_id: str | None) -> list[Any]:
+    """Only None requests all outputs. Never substitute a same-name speaker on rescan."""
     import soundcard as sc
 
     # WASAPI flags a harmless "data discontinuity" whenever playback starts or stops. soundcard adds an "always"
     # filter for it on import, so this one must come after the import to take precedence.
     warnings.filterwarnings("ignore", message="data discontinuity in recording")
     speakers = list(sc.all_speakers())
-    if device is None:
+    if any(not isinstance(s.id, str) or not s.id.strip() for s in speakers):
+        raise RuntimeError("Missing Windows playback endpoint ID.")
+    if device_id is None:
         return speakers
-    name = str(sd.query_devices(device).get("name", ""))
-    chosen = [speaker for speaker in speakers if speaker.name == name][:1]
-    if not chosen:
-        raise RuntimeError(f"Output device {name!r} is not available for system audio capture.")
+    chosen = [speaker for speaker in speakers if speaker.id == device_id]
+    if not device_id or len(chosen) != 1:
+        raise RuntimeError("Selected WASAPI output is not available for system audio. Choose an output again.")
     return chosen
 
 
@@ -404,6 +406,17 @@ class EngineConfig:
     system_device_index: Optional[int] = None
     allow_mixed_fallback: bool = False
     language: Optional[str] = "en"
+    system_device_id: str | None = None
+
+    @property
+    def loopback_id(self) -> str | None:
+        # A saved PortAudio index cannot identify a Windows endpoint after a restart.
+        # Reserve the empty string for selections that require operator confirmation.
+        if self.system_device_index is not None or (
+            self.system_device_id is not None and not isinstance(self.system_device_id, str)
+        ):
+            return ""
+        return self.system_device_id
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -427,22 +440,25 @@ class EngineConfig:
                 "Capture mode must be one of mic, loopback, or mixed."
             )
         if capture_mode in {CAPTURE_MODE_LOOPBACK, CAPTURE_MODE_MIXED}:
-            if self.system_device_index is None:
+            if self.loopback_id is None:
                 if default_wasapi_output_device() is None:
                     errors.append(
                         "Windows has no default playback device for system audio capture. "
                         "Choose a WASAPI output device under Output."
                     )
-            elif not has_wasapi_output_device(self.system_device_index):
-                errors.append(
-                    "Selected loopback device is not WASAPI output. Windows loopback capture requires WASAPI output."
-                )
+            else:
+                try:
+                    available = [device["id"] for device in list_output_devices()]
+                except Exception:
+                    available = []
+                if not self.loopback_id or available.count(self.loopback_id) != 1:
+                    errors.append("Selected WASAPI output is unavailable. Choose a system output again.")
         if capture_mode != CAPTURE_MODE_MIC:
             if os.name != "nt":
                 errors.append("Loopback capture requires Windows platform support.")
         whisper_path = self._validate_folder("Whisper model", self.whisper_model_dir, errors)
         if whisper_path:
-            if self.device.lower().startswith("openvino"):
+            if _model_backend(self.device) == "openvino":
                 missing = openvino_missing_files(whisper_path)
                 if missing:
                     errors.append(
@@ -592,9 +608,6 @@ def transcription_segment_is_usable(segment: Any, text: str) -> bool:
     return True
 
 
-OPENVINO_CACHE_DIR_NAME = ".ov_cache"
-
-
 def _transcript_segment(text: str, start: float, end: float) -> SimpleNamespace:
     return SimpleNamespace(
         text=text,
@@ -635,33 +648,75 @@ def merge_timestamped_pieces(pieces: list[tuple[str, float, float]]) -> list[Sim
     return rows
 
 
+def _openvino_cache_dir(model_dir: str, repo_id: str | None, device: str) -> Path | None:
+    """Only a verified revision can share compiled blobs across launches."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not repo_id or not local:
+        return None
+    base = Path(local)
+    try:
+        if (not base.is_absolute() or base.is_symlink() or base.is_junction()
+                or base.resolve().drive.startswith("\\\\")):
+            return None
+        revision = manifest_entry(load_model_manifest(), repo_id)["revision"]
+        key = (
+            repo_id, revision, device,
+            importlib.metadata.version("openvino"), importlib.metadata.version("openvino-genai"),
+        )
+        digest = hashlib.sha256(repr(key).encode()).hexdigest()
+        # LOCALAPPDATA is the user's private profile directory. Python 3.13 applies
+        # a user/admin-only ACL for mode 0700 on Windows. Reject redirected folders.
+        cache = base / ("OfflineMeetingTranscriberCache-" + digest)
+        if cache.is_symlink() or cache.is_junction() or cache.resolve().is_relative_to(Path(model_dir).resolve()):
+            return None
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            info = cache.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return None
+        return cache
+    except (OSError, RuntimeError, ValueError, importlib.metadata.PackageNotFoundError):
+        return None  # A cache is optional. Never fall back to the model directory.
+
+
 class OpenVinoWhisperModel:
     """OpenVINO GenAI Whisper on the Intel GPU, falling back to the OpenVINO CPU device with the same model."""
 
-    def __init__(self, model_dir: str, device: str, language: Optional[str] = "en"):
+    def __init__(
+        self, model_dir: str, device: str, language: Optional[str] = "en", *, repo_id: str | None = None
+    ):
         import openvino_genai as ov_genai
 
         self.model_dir = model_dir
+        self._repo_id = repo_id
         self.language = language
         self.device = device
         self.fallback_reason = ""
         try:
-            self.pipeline = self._create_pipeline(ov_genai, model_dir, device)
+            self.pipeline = self._create_pipeline(ov_genai, device)
+        except ModelIntegrityError:
+            raise
         except Exception as exc:
             if device.upper() == "CPU":
                 raise
+            self._recheck_model()
             self.fallback_reason = f"OpenVINO {device} unavailable ({exc}); using the CPU instead."
             self.device = "CPU"
-            self.pipeline = self._create_pipeline(ov_genai, model_dir, "CPU")
+            self.pipeline = self._create_pipeline(ov_genai, "CPU")
 
-    @staticmethod
-    def _create_pipeline(ov_genai: Any, model_dir: str, device: str) -> Any:
-        # Compiling the model for the GPU takes about 30 seconds; the cache makes later starts much faster.
-        cache_dir = Path(model_dir) / OPENVINO_CACHE_DIR_NAME
+    def _recheck_model(self) -> None:
+        if verify_managed_model(self.model_dir, backend="openvino") != self._repo_id:
+            raise ModelIntegrityError("The model folder changed before OpenVINO retry. Reload the model.")
+
+    def _create_pipeline(self, ov_genai: Any, device: str) -> Any:
+        model_dir = self.model_dir
+        cache_dir = _openvino_cache_dir(model_dir, self._repo_id, device)
+        if cache_dir is None:
+            return ov_genai.WhisperPipeline(model_dir, device)
         try:
-            cache_dir.mkdir(exist_ok=True)
             return ov_genai.WhisperPipeline(model_dir, device, CACHE_DIR=str(cache_dir))
         except (TypeError, OSError):
+            self._recheck_model()
             return ov_genai.WhisperPipeline(model_dir, device)
 
     def transcribe(self, samples: Any, **kwargs: Any) -> tuple[list[Any], Any]:
@@ -769,6 +824,9 @@ class MeetingTranscriberEngine:
         self._event_handlers: list[EventHandler] = []
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._loopback_lock = threading.Lock()
+        self._loopback_generation = 0
+        self._loopback_blocks: dict[str, deque] = {}
         self._threads: list[threading.Thread] = []
         # Recorder -> fan-out hand-off; the fan-out thread never blocks, so this stays near empty.
         self._raw_chunk_queue: queue.Queue[AudioChunk | None] = queue.Queue(maxsize=RAW_CHUNK_QUEUE_SIZE)
@@ -794,12 +852,13 @@ class MeetingTranscriberEngine:
         if errors:
             raise ValueError("\n".join(errors))
         self._stop_event.clear()
-        self._pause_event.clear()
+        self._set_paused(False)
         with self._state_lock:
             self._audio_block_count = 0
             self._audio_peak_rms = 0.0
             self._audio_chunk_count = 0
         self._emit("status", {"message": "Loading models"})
+        self._emit("log", {"message": "Using local speech detection. ONNX voice activity detection is disabled."})
 
         self._threads = [
             threading.Thread(target=self._recording_loop, name="recorder", daemon=True),
@@ -828,12 +887,24 @@ class MeetingTranscriberEngine:
             self._emit("error", {"message": diagnostic})
         self._emit("status", {"message": "Stopped"})
 
+    def _set_paused(self, paused: bool) -> None:
+        with self._loopback_lock:
+            if self._pause_event.is_set() == paused:
+                return
+            if paused:
+                self._pause_event.set()
+            else:
+                self._pause_event.clear()
+            self._loopback_generation += 1
+            for blocks in self._loopback_blocks.values():
+                blocks.clear()
+
     def pause(self) -> None:
-        self._pause_event.set()
+        self._set_paused(True)
         self._emit("status", {"message": "Paused"})
 
     def resume(self) -> None:
-        self._pause_event.clear()
+        self._set_paused(False)
         self._emit("status", {"message": "Recording"})
 
     def _recording_loop(self) -> None:
@@ -854,8 +925,7 @@ class MeetingTranscriberEngine:
         if capture_mode in {CAPTURE_MODE_MIC, CAPTURE_MODE_MIXED}:
             specs.append((CAPTURE_SOURCES_MIC, self.config.input_device))
         if capture_mode in {CAPTURE_MODE_LOOPBACK, CAPTURE_MODE_MIXED}:
-            # None ("Default output") records every playback device; see loopback_speakers.
-            specs.append((CAPTURE_SOURCES_LOOPBACK, self.config.system_device_index))
+            specs.append((CAPTURE_SOURCES_LOOPBACK, self.config.loopback_id))
 
         if not specs:
             self._emit(
@@ -1003,7 +1073,7 @@ class MeetingTranscriberEngine:
 
             accumulated = np.concatenate([accumulated, block])
 
-        def open_capture_stream(source_name: str, device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
+        def open_capture_stream(source_name: str, device: int | str | None, source_rate: int, q: InputBlockBuffer) -> None:
             def callback(indata: Any, frames: int, callback_time: Any, status: Any) -> None:
                 del frames
                 del callback_time
@@ -1015,8 +1085,6 @@ class MeetingTranscriberEngine:
             if source_name == CAPTURE_SOURCES_LOOPBACK:
                 if os.name != "nt":
                     raise RuntimeError("Loopback capture requires Windows.")
-                if device is not None and not has_wasapi_output_device(device):
-                    raise RuntimeError("Selected loopback device is not WASAPI output.")
                 record_loopback(device, source_rate, q)
                 return
 
@@ -1043,7 +1111,7 @@ class MeetingTranscriberEngine:
 
             q.close()
 
-        def record_loopback(device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
+        def record_loopback(device: str | None, source_rate: int, q: InputBlockBuffer) -> None:
             self._emit("log", {"message": f"Opening {CAPTURE_SOURCES_LOOPBACK} stream..."})
             block_frames = max(1, source_rate // 10)
             # Import before joining COM: soundcard joins COM itself on first import and treats "already joined"
@@ -1052,31 +1120,53 @@ class MeetingTranscriberEngine:
 
             device_blocks: dict[str, deque] = {}
             device_threads: dict[str, threading.Thread] = {}
-            blocks_lock = threading.Lock()
+            blocks_lock = self._loopback_lock
+            with blocks_lock:
+                self._loopback_blocks = device_blocks
 
             def record_device(device_id: str, name: str) -> None:
                 try:
                     with com_initialized():
                         loopback = soundcard.get_microphone(id=device_id, include_loopback=True)
-                        with loopback.recorder(samplerate=source_rate, blocksize=block_frames) as recorder:
-                            self._emit("log", {"message": f"System audio: listening to {name} @ {source_rate} Hz"})
-                            while not self._stop_event.is_set():
-                                # Every channel, averaged to mono: some meeting apps play voices on one side only.
-                                block = np.asarray(recorder.record(numframes=block_frames), dtype=np.float32)
-                                with blocks_lock:
-                                    device_blocks[device_id].append(block.mean(axis=1))
+                        # SoundCard can fall back to a name match if an endpoint vanished since the scan.
+                        if loopback.id != device_id or not loopback.isloopback:
+                            raise RuntimeError("Playback endpoint changed before recording started.")
+                        while not self._stop_event.is_set():
+                            with blocks_lock:
+                                generation = self._loopback_generation
+                            if self._pause_event.is_set():
+                                self._stop_event.wait(0.05)
+                                continue
+                            # SoundCard can retain part of a frame block between reads. Reopen
+                            # after a transition so neither that tail nor the device backlog survives.
+                            with loopback.recorder(samplerate=source_rate, blocksize=block_frames) as recorder:
+                                self._emit("log", {"message": f"System audio: listening to {name} @ {source_rate} Hz"})
+                                while not self._stop_event.is_set():
+                                    block = np.asarray(recorder.record(numframes=block_frames), dtype=np.float32)
+                                    with blocks_lock:
+                                        if generation != self._loopback_generation or self._stop_event.is_set():
+                                            break
+                                        # Some meeting apps play voices on one side only.
+                                        device_blocks[device_id].append(block.mean(axis=1))
                 except Exception as exc:
                     # Unplugged mid-meeting: the other devices carry on, and the rescan picks it up if it returns.
                     if not self._stop_event.is_set():
                         self._emit("log", {"message": f"System audio: stopped listening to {name} ({exc})"})
 
+            missing_output = False
+
             def listen_to_new_devices(first_scan: bool) -> None:
+                nonlocal missing_output
                 try:
-                    speakers = loopback_speakers(sd, device)
+                    speakers = loopback_speakers(device)
                 except Exception:
                     if first_scan:
                         raise
+                    if device is not None and not missing_output:
+                        self._emit("log", {"message": "Selected output unavailable. Reconnect it or choose another output."})
+                        missing_output = True
                     return
+                missing_output = False
                 for speaker in speakers:
                     device_id = str(speaker.id)
                     running = device_threads.get(device_id)
@@ -1105,7 +1195,6 @@ class MeetingTranscriberEngine:
                     if now >= next_scan:
                         listen_to_new_devices(first_scan=False)
                         next_scan = now + LOOPBACK_RESCAN_SECONDS
-                    mixed = None
                     with blocks_lock:
                         live = [device_id for device_id, thread in device_threads.items() if thread.is_alive()]
                         pending = [blocks for blocks in device_blocks.values() if blocks]
@@ -1115,19 +1204,19 @@ class MeetingTranscriberEngine:
                         waited = waiting_since is not None and now - waiting_since >= LOOPBACK_MIX_WAIT_SECONDS
                         if pending and (all_ready or waited):
                             mixed = sum(blocks.popleft() for blocks in pending)
-                    if mixed is not None:
-                        waiting_since = None
-                        if not self._pause_event.is_set():
                             q.push_from_callback(np.clip(mixed, -1.0, 1.0))
-                        continue
+                            waiting_since = None
+                            continue
                     if pending and waiting_since is None:
                         waiting_since = now
                     time.sleep(0.01)
             for thread in device_threads.values():
                 thread.join(timeout=1.0)
+            with blocks_lock:
+                device_blocks.clear()
             q.close()
 
-        def run_capture(source_name: str, device: Optional[int], source_rate: int, q: InputBlockBuffer) -> None:
+        def run_capture(source_name: str, device: int | str | None, source_rate: int, q: InputBlockBuffer) -> None:
             # A capture thread that dies silently leaves recording waiting forever on an empty queue.
             try:
                 open_capture_stream(source_name, device, source_rate, q)
@@ -1138,11 +1227,11 @@ class MeetingTranscriberEngine:
 
         for source_name, source_device in specs:
             try:
-                source_rate = preferred_input_sample_rate(sd, source_device, model_sample_rate)
                 if source_name == CAPTURE_SOURCES_LOOPBACK:
-                    # soundcard converts every device to this one rate, so one rate serves all of them.
-                    rate_device = source_device if source_device is not None else default_wasapi_output_device()
-                    source_rate = preferred_output_sample_rate(sd, rate_device, model_sample_rate)
+                    # SoundCard converts all outputs to a common rate. The default only supplies that rate.
+                    source_rate = preferred_output_sample_rate(sd, default_wasapi_output_device(), model_sample_rate)
+                else:
+                    source_rate = preferred_input_sample_rate(sd, source_device, model_sample_rate)
                 source_queues[source_name] = InputBlockBuffer()
                 source_buffers[source_name] = np.empty((0,), dtype=np.float32)
                 source_rates[source_name] = source_rate
@@ -1465,6 +1554,8 @@ def _model_cache_key(config: EngineConfig) -> tuple[Any, ...]:
         config.compute_type,
         effective_cpu_threads(config.cpu_threads, device),
         config.num_workers,
+        # A setup junction can make a previously custom folder managed without changing its resolved path.
+        managed_model_repo(config.whisper_model_dir),
     )
 
 
@@ -1481,10 +1572,11 @@ def load_whisper_model(config: EngineConfig) -> Any:
         if model is None:
             # Every fresh load re-checks a setup-managed model against the approved digests (TM-004). A failed
             # check raises before the model files are parsed.
-            from model_integrity import verify_managed_model
-
-            repo_id = verify_managed_model(config.whisper_model_dir)
-            model = _create_whisper_model(config)
+            backend = _model_backend(config.device)
+            repo_id = verify_managed_model(config.whisper_model_dir, backend=backend)
+            if repo_id != key[-1]:
+                raise ModelIntegrityError("The model folder changed during verification. Reload the model.")
+            model = _create_whisper_model(config, backend, repo_id)
             _model_cache[key] = model
             _verified_models[key] = repo_id
         return model
@@ -1550,23 +1642,27 @@ def clear_whisper_model_cache() -> None:
         _verified_models.clear()
 
 
-def _create_whisper_model(config: EngineConfig) -> Any:
+def _create_whisper_model(config: EngineConfig, backend: str, repo_id: str | None) -> Any:
     if not Path(config.whisper_model_dir).is_dir():
         raise FileNotFoundError(f"Whisper model folder not found: {config.whisper_model_dir}")
     device = config.device.strip()
-    if device.lower() == "vulkan":
-        from model_integrity import verify_managed_model
+    if backend == "vulkan":
         from vulkan_model import VulkanModel
 
         def load_cpu():
             # A device can fail hours after preload. Recheck before opening the CPU files.
-            verify_managed_model(config.whisper_model_dir)
-            return _create_whisper_model(replace(config, device="cpu", compute_type="int8"))
+            cpu_repo = verify_managed_model(config.whisper_model_dir, backend="ctranslate2")
+            if cpu_repo != repo_id:
+                raise ModelIntegrityError("The model folder changed before CPU fallback. Reload the model.")
+            cpu = replace(config, device="cpu", compute_type="int8")
+            return _create_whisper_model(cpu, "ctranslate2", cpu_repo)
 
         return VulkanModel(Path(config.whisper_model_dir), effective_cpu_threads(config.cpu_threads, device), load_cpu)
-    if device.lower().startswith("openvino"):
+    if backend == "openvino":
         _, _, openvino_device = device.partition(":")
-        return OpenVinoWhisperModel(config.whisper_model_dir, openvino_device or "GPU", config.language)
+        return OpenVinoWhisperModel(
+            config.whisper_model_dir, openvino_device or "GPU", config.language, repo_id=repo_id
+        )
 
     from faster_whisper import WhisperModel
 
@@ -1597,13 +1693,18 @@ def list_input_devices() -> list[dict[str, Any]]:
         if int(device.get("max_input_channels", 0)) > 0:
             hostapi_index = int(device.get("hostapi", -1))
             hostapi_name = ""
+            default_wasapi = False
             if 0 <= hostapi_index < len(hostapis):
                 hostapi_name = str(hostapis[hostapi_index].get("name", ""))
+                default_wasapi = (
+                    "wasapi" in hostapi_name.lower() and hostapis[hostapi_index].get("default_input_device") == index
+                )
             devices.append(
                 {
                     "index": index,
                     "name": device.get("name", f"Input {index}"),
                     "hostapi": hostapi_name,
+                    "default_wasapi": default_wasapi,
                     "channels": device.get("max_input_channels", 0),
                     "default_samplerate": device.get("default_samplerate"),
                 }
@@ -1611,35 +1712,11 @@ def list_input_devices() -> list[dict[str, Any]]:
     return devices
 
 
-def list_output_devices() -> list[dict[str, Any]]:
-    try:
-        import sounddevice as sd
-    except Exception:
+def list_output_devices() -> list[dict[str, str]]:
+    """Use the same Windows endpoint IDs for discovery, validation and capture."""
+    if os.name != "nt":
         return []
+    import soundcard  # Import before joining COM, as in record_loopback.
 
-    devices = []
-    try:
-        hostapis = sd.query_hostapis()
-    except Exception:
-        hostapis = []
-    for index, device in enumerate(sd.query_devices()):
-        if int(device.get("max_output_channels", 0)) > 0:
-            hostapi_index = int(device.get("hostapi", -1))
-            hostapi_name = ""
-            wasapi = False
-            if 0 <= hostapi_index < len(hostapis):
-                hostapi_name = str(hostapis[hostapi_index].get("name", ""))
-                wasapi = "wasapi" in hostapi_name.lower()
-            devices.append(
-                {
-                    "index": index,
-                    "name": device.get("name", f"Output {index}"),
-                    "hostapi": hostapi_name,
-                    "channels": device.get("max_output_channels", 0),
-                    "default_samplerate": device.get("default_samplerate"),
-                    "wasapi": wasapi,
-                }
-            )
-    return devices
-
-
+    with com_initialized():
+        return [{"id": speaker.id, "name": speaker.name} for speaker in loopback_speakers(None)]

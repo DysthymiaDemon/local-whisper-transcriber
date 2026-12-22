@@ -7,7 +7,7 @@ UDP sends) to non-loopback hosts.
 
 Limits: these are Python hooks. They do not cover native libraries that open their own sockets,
 other processes, or code that deliberately removes them. FFmpeg decoding is restricted separately
-(local files only, in a contained child process). A hard guarantee needs an operating-system
+(one selected file handle in a contained child process). A hard guarantee needs an operating-system
 control such as an outbound Windows Firewall rule for the runtime.
 """
 from __future__ import annotations

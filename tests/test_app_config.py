@@ -101,13 +101,14 @@ class PortableConfigTests(unittest.TestCase):
         self.assertEqual(config.overlap_seconds, 1.5)
 
     def test_config_file_overrides_portable_defaults(self):
+        model_path = "D:/models/whisper" if os.name == "nt" else "/models/whisper"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config_file = root / "config.json"
             config_file.write_text(
                 json.dumps(
                     {
-                        "whisper_model_dir": "D:/models/whisper",
+                        "whisper_model_dir": model_path,
                         "chunk_seconds": 12,
                         "overlap_seconds": 3,
                     }
@@ -117,9 +118,20 @@ class PortableConfigTests(unittest.TestCase):
 
             config = load_portable_config(root)
 
-        self.assertEqual(config.whisper_model_dir, "D:/models/whisper")
+        self.assertEqual(config.whisper_model_dir, model_path)
         self.assertEqual(config.chunk_seconds, 12)
         self.assertEqual(config.overlap_seconds, 3)
+
+    def test_output_endpoint_round_trips_and_legacy_selection_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "config.json"
+            path.write_text(json.dumps({"system_device_id": "{USB-B}"}))
+            save_portable_config(load_portable_config(root), root)
+            self.assertEqual(load_portable_config(root).loopback_id, "{USB-B}")
+            for invalid in ({"system_device_index": 3}, {"system_device_id": 3}):
+                path.write_text(json.dumps(invalid))
+                self.assertEqual(load_portable_config_safely(root)[0].loopback_id, "")
 
     def test_relative_paths_in_config_resolve_against_app_root(self):
         with tempfile.TemporaryDirectory() as tmp:

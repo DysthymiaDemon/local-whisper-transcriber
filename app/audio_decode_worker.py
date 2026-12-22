@@ -2,7 +2,7 @@
 
 Meeting files come from other people, and FFmpeg parses them in native code. Decoding happens here, in a child
 process that the GUI puts in a Windows job (memory cap, no child processes), with Python networking blocked and
-FFmpeg limited to local files. A crash or hang in the decoder ends this process, not the app.
+FFmpeg limited to a single input handle. A crash or hang in the decoder ends this process, not the app.
 
 Protocol, on stdout: one JSON header line {"duration": seconds or null}, then raw little-endian float32 samples.
 On failure: one JSON line {"error": message} on stderr and exit code 2.
@@ -17,10 +17,16 @@ from typing import BinaryIO, Iterator
 
 SAMPLE_RATE = 16000
 DECODE_EXIT_ERROR = 2
+# FFmpeg demuxer names for the recording picker, including the MOV and Matroska aliases.
+RECORDING_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,mp3,wav,matroska,webm,aac,asf"
+
+
+def deny_secondary_open(url: str, flags: int, options: dict) -> BinaryIO:
+    raise PermissionError("Recordings cannot open additional files or streams.")
 
 
 def checked_input_path(raw: str) -> Path:
-    """Only an existing regular local file: no URLs, device names, pipes or folders."""
+    """Allow a selected regular file, including an explicit network share, but no URLs or devices."""
     if not raw or "://" in raw or raw.startswith(("\\\\.\\", "\\\\?\\", "//./", "//?/")):
         raise ValueError("Only a recording file on this computer can be transcribed.")
     path = Path(raw).resolve()
@@ -54,8 +60,11 @@ def decode_to(output: BinaryIO, raw_path: str) -> None:
     import numpy as np
 
     path = checked_input_path(raw_path)
-    # protocol_whitelist=file: FFmpeg may not follow a playlist or reference to http, rtsp, etc.
-    with av.open(str(path), options={"protocol_whitelist": "file"}) as container:
+    # Python opens the chosen file. FFmpeg gets read-only I/O and no protocol for further opens.
+    options = {"format_whitelist": RECORDING_FORMATS, "protocol_whitelist": "none"}
+    with path.open("rb") as source, av.open(
+        source, mode="r", container_options=options, io_open=deny_secondary_open
+    ) as container:
         if not container.streams.audio:
             raise ValueError("The selected recording contains no audio track.")
         stream = container.streams.audio[0]
@@ -75,8 +84,9 @@ def main(argv: list[str]) -> int:
     from offline_guard import enforce_offline
 
     enforce_offline()
-    sys.stdin.buffer.read(1)  # Wait until the GUI has placed this process in its job.
     try:
+        if sys.stdin.buffer.read(1) != b"g":
+            raise ValueError("The decoder did not receive permission to start.")
         if len(argv) != 1:
             raise ValueError("Expected one recording path.")
         decode_to(sys.stdout.buffer, argv[0])

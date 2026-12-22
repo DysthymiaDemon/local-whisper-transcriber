@@ -1,10 +1,13 @@
 import base64
+import hashlib
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 
@@ -28,6 +31,7 @@ class StandaloneLauncherTests(unittest.TestCase):
         payload = generator.build_payload(PROJECT_ROOT)
         files = payload["files"]
 
+        self.assertEqual(set(files), set(generator.PAYLOAD_FILES))
         self.assertIn("app/bootstrap_launcher.py", files)
         self.assertIn("app/meeting_transcriber_gui.py", files)
         self.assertIn("app/transcriber_engine.py", files)
@@ -39,13 +43,24 @@ class StandaloneLauncherTests(unittest.TestCase):
     def test_committed_launcher_payload_is_current(self):
         generator = load_generator()
 
+        def unpack(content):
+            # zlib and zlib-ng can encode identical bytes differently. Verify the
+            # digest, then compare both the complete source template and payload.
+            prefix, body = content.split('PAYLOAD_SHA256 = "', 1)
+            digest, body = body.split('"\nPAYLOAD_B64 = """\n', 1)
+            encoded, suffix = body.split('\n""".strip()', 1)
+            compressed = base64.b64decode(encoded.replace("\n", ""), validate=True)
+            self.assertEqual(hashlib.sha256(compressed).hexdigest(), digest)
+            return prefix, zlib.decompress(compressed), suffix
+
         expected = generator.generate(PROJECT_ROOT)
         actual = LAUNCHER_PATH.read_text(encoding="utf-8")
 
-        self.assertEqual(actual, expected)
+        self.assertEqual(unpack(actual), unpack(expected))
 
     def test_payload_is_line_ending_independent(self):
         generator = load_generator()
+        generator.PAYLOAD_FILES = ("app/module.py",)
         with tempfile.TemporaryDirectory() as tmp:
             for newline in ("\n", "\r\n"):
                 root = Path(tmp) / repr(newline)
@@ -56,6 +71,44 @@ class StandaloneLauncherTests(unittest.TestCase):
             crlf = generator.build_payload(Path(tmp) / repr("\r\n"))
 
         self.assertEqual(lf, crlf)
+
+    def test_payload_rejects_unlisted_files_in_both_release_folders(self):
+        generator = load_generator()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in generator.PAYLOAD_FILES:
+                file = root / name
+                file.parent.mkdir(exist_ok=True)
+                file.write_bytes(b"fixture")
+            payload = generator.build_payload(root)
+            for folder in ("app", "resources"):
+                extra = root / folder / "config.json"
+                extra.write_text("private")
+                with self.assertRaisesRegex(RuntimeError, "Unexpected payload entry"):
+                    generator.build_payload(root)
+                extra.unlink()
+            payload["files"]["app/unlisted.py"] = {}
+            with self.assertRaisesRegex(RuntimeError, "manifest"):
+                generator.render_launcher(payload)
+
+    def test_payload_rejects_links_even_at_approved_paths(self):
+        generator = load_generator()
+        generator.PAYLOAD_FILES = ("app/module.py", "resources/data.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "outside"
+            source.write_text("fixture")
+            for name in generator.PAYLOAD_FILES:
+                (root / name).parent.mkdir()
+            for name in generator.PAYLOAD_FILES:
+                link = root / name
+                try:
+                    link.symlink_to(source)
+                except OSError as exc:
+                    self.skipTest(f"Cannot create symlinks: {exc}")
+                with self.assertRaisesRegex(RuntimeError, "Linked payload path"):
+                    generator.build_payload(root)
+                link.unlink()
 
     def test_launcher_rejects_payload_paths_outside_install_root(self):
         namespace = {"__name__": "embedded_launcher"}
@@ -70,7 +123,7 @@ class StandaloneLauncherTests(unittest.TestCase):
     def test_launcher_targets_python_313(self):
         content = LAUNCHER_PATH.read_text(encoding="utf-8")
 
-        self.assertEqual(content.splitlines()[0], "#! python3.13")
+        self.assertEqual(content.splitlines()[0], "#! python3.13 -I")
         self.assertIn("REQUIRED_PYTHON = (3, 13)", content)
 
     def test_launcher_refuses_other_python_before_extracting(self):
@@ -86,14 +139,13 @@ class StandaloneLauncherTests(unittest.TestCase):
         self.assertIn("64-bit Python 3.11", shown[0])
         self.assertIn(sys.executable, shown[0])
 
-    def test_launcher_sets_log_root_to_copied_file_folder(self):
+    def test_launcher_keeps_logs_in_private_install(self):
         content = LAUNCHER_PATH.read_text(encoding="utf-8")
 
-        self.assertIn('os.environ["LOCAL_WHISPER_LOG_ROOT"] = str(launcher_path.parent)', content)
+        self.assertIn('os.environ["LOCAL_WHISPER_LOG_ROOT"] = str(install_root)', content)
 
     def test_readme_publishes_the_current_launcher_checksum(self):
-        generator = load_generator()
-        digest = generator.launcher_sha256(generator.generate(PROJECT_ROOT))
+        digest = hashlib.sha256(LAUNCHER_PATH.read_bytes()).hexdigest()
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
         self.assertIn(f"`Open Offline Meeting Transcriber.pyw` SHA-256: `{digest}`", readme)
@@ -158,21 +210,28 @@ class StandaloneLauncherTests(unittest.TestCase):
         self.assertIn("event.ignore()", content)
         self.assertNotIn("engine.stop()\n        event.accept()", content)
 
-    def test_init_only_extracts_beside_copied_launcher(self):
+    def test_direct_launch_ignores_siblings_and_uses_private_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             copied_launcher = folder / LAUNCHER_PATH.name
             shutil.copy2(LAUNCHER_PATH, copied_launcher)
+            local = folder / "Local App Data"
+            local.mkdir()
+            for module in ("argparse", "hashlib", "subprocess", "__future__"):
+                (folder / (module + ".py")).write_text("# Empty sibling, not a standard library module")
 
             result = subprocess.run(
                 [sys.executable, str(copied_launcher), "--init-only"],
+                cwd=folder,
+                env={**os.environ, "PYTHONPATH": str(folder), "LOCALAPPDATA": str(local)},
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=False,
             )
 
-            app_root = folder / "OfflineMeetingTranscriber"
+            app_root = local / "OfflineMeetingTranscriber"
+            self.assertFalse((folder / "OfflineMeetingTranscriber").exists())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(Path(result.stdout.strip()), app_root.resolve())
             self.assertTrue((app_root / "app" / "bootstrap_launcher.py").is_file())
@@ -182,15 +241,17 @@ class StandaloneLauncherTests(unittest.TestCase):
             self.assertFalse((app_root / "models" / "speechbrain-ecapa").exists())
             self.assertTrue((app_root / "transcripts").is_dir())
 
-    def test_init_only_uses_current_folder_when_named_like_app(self):
+    def test_isolated_launch_ignores_folder_named_like_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             app_root = Path(tmp) / "OfflineMeetingTranscriber"
             app_root.mkdir()
             copied_launcher = app_root / LAUNCHER_PATH.name
             shutil.copy2(LAUNCHER_PATH, copied_launcher)
 
+            local = Path(tmp) / "local"
             result = subprocess.run(
-                [sys.executable, str(copied_launcher), "--init-only"],
+                [sys.executable, "-I", str(copied_launcher), "--init-only"],
+                env={**os.environ, "LOCALAPPDATA": str(local)},
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -198,8 +259,8 @@ class StandaloneLauncherTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(Path(result.stdout.strip()), app_root.resolve())
-            self.assertTrue((app_root / "app" / "bootstrap_launcher.py").is_file())
+            self.assertEqual(Path(result.stdout.strip()), (local / "OfflineMeetingTranscriber").resolve())
+            self.assertFalse((app_root / "app").exists())
 
     def test_init_only_honors_install_root_override(self):
         with tempfile.TemporaryDirectory() as tmp:

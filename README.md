@@ -14,7 +14,7 @@ It is built for managed corporate Windows 11 laptops:
 You need Python 3.13 (64-bit). On a managed laptop, install it from the company software portal.
 
 1. Copy `Open Offline Meeting Transcriber.pyw` to a folder of your choice. If you received the file from someone else rather than from this repository, check it first (see [Checking the launcher](#checking-the-launcher)).
-2. Double-click it. It creates an `OfflineMeetingTranscriber` folder next to itself.
+2. Double-click it. The launcher starts Python in isolated mode and installs under `%LOCALAPPDATA%\OfflineMeetingTranscriber`. For older installations, see [Upgrading an existing install](#upgrading-an-existing-install).
 3. Review **Choose a speech model**. Setup checks this PC locally and preselects a **Recommended** model. You can select another compatible option. If Hugging Face is blocked, select **Whisper Large V3 Turbo** or **Whisper Small English** from **OpenAI**.
 4. Click **Install**. Setup downloads the required packages and selected model, then converts OpenAI models locally. The CPU slider starts at **Light** (25%). Drag it to **Medium** (50%), **High** (75%) or **Ultra** (100%). Ultra removes the setup limit. Actual CPU use depends on the work in progress.
 5. Wait for Meeting Scribe to open. Future launches reuse the verified model offline. If a host denies access, click **Choose another model**, select an allowed source and click **Install** again. **Retry this step** repeats the same download.
@@ -46,9 +46,11 @@ Transcript lines look like this:
 
 ### Capture modes
 
-- **Microphone**: your own microphone.
+- **Microphone** uses your saved selection or the Windows WASAPI default microphone when available.
 - **System audio (loopback)**: what the laptop plays, for example the other people in a Teams call. This needs a WASAPI output device. With **Output** set to **All outputs**, the default, it records every playback device at once (headset, earphones and speakers), so it hears the meeting whichever device the meeting app uses. A headset plugged in or switched on mid-meeting is picked up within about 2 seconds. To record only one device, choose it under **Output**.
 - **Mixed**: microphone and system audio together.
+
+The selector distinguishes outputs with identical names by their Windows endpoint IDs. If your saved output is unavailable or was saved as a numeric index by an older version, select it again before recording. Pausing discards pending system audio and resuming starts fresh capture on the same endpoints.
 
 ### Advanced settings
 
@@ -101,7 +103,7 @@ Whisper pads every chunk to 30 seconds, so a chunk costs about the same whatever
 
 The speech model is not loaded when the app opens. It starts when you open the recording window, pick a recording to transcribe, or click the red **Start Model** light. Before loading, the app checks every model file against the approved SHA-256 digests, which adds about 1 to 1.5 seconds. If you click **Record** before the light is green, audio is kept and transcribed once the model is ready.
 
-The first start on an Intel GPU compiles the model, which takes about 30 seconds. The compiled model is cached in `models\openvino-whisper\.ov_cache`, so later starts take a few seconds.
+The first start on an Intel GPU compiles the model, which takes about 30 seconds. For managed models, the app keeps a private cache under `%LOCALAPPDATA%` for each model revision, device and OpenVINO runtime version. It skips persistent caching for custom models and when the private location is unavailable. You can leave old `.ov_cache` folders in place. The app ignores them.
 
 If the GPU driver fails, the OpenVINO engine runs the same model on the CPU, and the home screen says so.
 
@@ -117,12 +119,20 @@ Setup checks that the model folder is complete. The app never loads a partial fo
 
 ### Upgrading an existing install
 
+Previous versions installed beside the launcher. The updated launcher leaves that folder and its transcripts in place. By default, it starts a separate installation under `%LOCALAPPDATA%\OfflineMeetingTranscriber`. To reuse a previous installation that only you or IT can modify, pass its full path on each launch. For example, run the following from the folder containing the old installation.
+
+```bat
+py -3.13 -I "Open Offline Meeting Transcriber.pyw" --install-root "%CD%\OfflineMeetingTranscriber"
+```
+
+For a shared or untrusted folder, use the new default and follow the [offline model transfer instructions](docs/offline_setup.md#cpu-model-sources) if needed. Keep the previous runtime and executable files out of the new installation.
+
 Working installations keep their selected model and open offline. An existing install with an incomplete download opens the picker. Setup offers repair if it cannot verify a managed model. Changes to a model detected at load time require reopening the launcher.
 
 To change models, close the app. Open Command Prompt in the folder containing the updated launcher and run the following command.
 
 ```bat
-py -3.13 "Open Offline Meeting Transcriber.pyw" --setup
+py -3.13 -I "Open Offline Meeting Transcriber.pyw" --setup
 ```
 
 Select a model and click **Install**. Setup verifies the replacement before saving the selection. It preserves capture preferences, transcript location and custom model paths. AMD and CPU options for the same OpenAI model share a folder. Enabling AMD from a CPU-only installation requires downloading the original checkpoint again. Switching back to CPU reuses the installed fallback.
@@ -141,7 +151,7 @@ How the app stays offline after setup:
 - It loads models with `local_files_only=True` and only from a complete local folder.
 - It blocks Python network connections to anything other than this laptop (loopback). An attempt fails with "Network access is disabled after setup".
 
-- It decodes saved recordings in a separate process that cannot start other programs and is capped at 2 GB of memory. If Windows cannot apply those limits, the recording is not opened. FFmpeg may only open files, not network streams such as `http` or `rtsp`.
+- It decodes saved recordings in a separate process that cannot start other programs and is capped at 2 GB of memory. If Windows cannot apply those limits, the recording stays closed. The decoder gives FFmpeg one read-only handle, limits the supported formats and denies requests to open other files or streams.
 
 Limits:
 
@@ -156,14 +166,14 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 - **Packages:** every package, including dependencies, is pinned to one version and one SHA-256 hash in the `.lock.txt` files. pip installs with `--require-hashes --only-binary=:all: --no-deps`, so it refuses a changed file, anything built from source, and any package not in the lock. OpenVINO's telemetry package (`openvino-telemetry`) is deliberately left out. Only OpenVINO's model converter uses it, and this app never runs the converter. Setup also deletes it from older installs.
 - **Models** use `resources\model_manifest.json`. For OpenAI, setup checks the checkpoint length and SHA-256, verifies the packaged conversion data, then reads only the specified numeric tensor slices. It never deserializes the checkpoint pickle. The tokenizer and conversion data ship with the launcher, including [OpenAI's license](resources/OpenAI-Whisper-LICENSE.txt). Setup checks the converted files against independently recorded hashes before activating them. For Hugging Face, it checks files from the pinned revision. All four managed folders are checked on every fresh load, including their `MODEL_SOURCE.json` marker. The folder determines the approved model.
-- **Not covered by the model check:** the compiled GPU cache (`.ov_cache`), a model folder you set yourself under **Advanced** (it loads unchecked, and the log says so), and installed packages after setup. These rely on Windows folder permissions on the app folder.
+- **Model selection** checks that the chosen engine can use the managed model and that the manifest covers the files it needs. Setup copies only approved model files, then generates its own guide and marker. Custom folders under **Advanced** load unchecked and the log identifies them. Windows folder permissions protect installed packages and the private compiled cache.
 - **Transcript text** goes only to the window, the transcript file and, when you click Copy, the clipboard. It is not printed to a console or written to `error_log.txt`.
 
 ### Checking the launcher
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `a38668e5bc6dcbadc5f74905521a9a8072fd55d5424dc91cc192f2281ceb58e6`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `0cf79cc6468b4fcf7387040401082aacca98fad1dd1c94c94338c39155023d76`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -175,16 +185,15 @@ The launcher also checks its own embedded files. That check only catches damage,
 
 ### Corporate HTTPS inspection
 
-Setup trusts the Windows certificate store through `truststore`. If downloads still fail with `CERTIFICATE_VERIFY_FAILED`, IT can place `company-ca.pem`, `corporate-ca.pem` or `ca-bundle.pem` next to `Open Offline Meeting Transcriber.pyw`, or set `LOCAL_WHISPER_CA_BUNDLE`.
+Setup trusts the Windows certificate store through `truststore`. If downloads still fail with `CERTIFICATE_VERIFY_FAILED`, IT can place `company-ca.pem`, `corporate-ca.pem` or `ca-bundle.pem` in the installation folder, or set `LOCAL_WHISPER_CA_BUNDLE`.
 
 ## Where files go
 
 ```text
-<folder with the .pyw>\
-  Open Offline Meeting Transcriber.pyw
-  error_log.txt              (only after an error)
-  install_log.txt            (setup progress)
+%LOCALAPPDATA%\
   OfflineMeetingTranscriber\
+    error_log.txt            (only after an error)
+    install_log.txt          (setup progress)
     app\                     (extracted app source)
     resources\
     config.json
@@ -223,7 +232,7 @@ Source layout:
 - `tests/`: unit tests.
 - `docs/threat-model.md`: the security threat model and what has been fixed.
 
-The `.pyw` launcher embeds `app/` and `resources/`. After changing anything there, regenerate it and commit it. This also updates the checksum in this README:
+The `.pyw` launcher embeds only the release files listed in `PAYLOAD_FILES` in the generator. Review that list when adding or removing files in `app/` or `resources/`. The build rejects links and unexpected files. Regenerate the launcher after source changes and commit it with the updated README checksum.
 
 ```bat
 py -3.13 packaging\build_standalone_pyw.py

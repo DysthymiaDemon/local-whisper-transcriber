@@ -165,13 +165,15 @@ class ModelTests(unittest.TestCase):
     def test_copy_failure_restores_previous_model(self):
         staging = self.root / "staged"
         staging.mkdir()
+        for name in setup.model_manifest_entry(self.spec.repo_id)["files"]:
+            (staging / name).write_bytes(b"model")
         target = self.root / self.spec.target_subdir
         target.mkdir(parents=True)
         (target / "previous").write_text("original")
         with patch.object(setup, "_model_folder_ready_at", return_value=True), \
              patch.object(setup, "verify_model_digests", return_value=["changed: model.bin"]):
             with self.assertRaisesRegex(RuntimeError, "verification"):
-                setup.copy_staged_model_to_target(staging, target, self.spec.name, self.spec)
+                setup.copy_staged_model_to_target(staging, target, self.spec)
         self.assertEqual((target / "previous").read_text(), "original")
 
     def test_persistence_and_custom_folder(self):

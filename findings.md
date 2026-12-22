@@ -51,4 +51,6 @@ The diarization output also created many speakers for short/noisy segments. That
 
 ## Current Status
 
-No code fix applied in this findings document. Diagnosis only.
+The current engine defaults to English and runs its own activity and confidence checks with ONNX VAD disabled. The recording log identifies that choice and reports chunks with no speech. With no saved microphone selection, the GUI now prefers the Windows WASAPI default input over the generic input. A saved microphone takes precedence.
+
+Tests cover silence, weak speech, rejected segments and microphone selection. The original laptop recording and microphone were unavailable for a listening test.
