@@ -506,7 +506,7 @@ class InstallerNetworkTests(unittest.TestCase):
 
     def test_installer_has_no_automatic_network_call_or_onedrive_banner(self):
         source = (Path(__file__).resolve().parents[1] / "app" / "bootstrap_launcher.py").read_text(encoding="utf-8")
-        run_bootstrap_source = source.split("def run_bootstrap() -> int:", 1)[1]
+        run_bootstrap_source = source.split("def run_bootstrap(", 1)[1]
         before_window = run_bootstrap_source.split("window = tk.Tk()", 1)[0]
 
         self.assertNotIn("start_model_size_estimate", source)

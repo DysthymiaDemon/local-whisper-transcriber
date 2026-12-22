@@ -31,6 +31,7 @@ from app_config import append_error_log, application_root, error_log_root, sourc
 import model_integrity
 import openai_models
 import model_picker
+import vulkan_assets
 from model_integrity import (
     MODEL_MANIFEST_FILE,
     MODEL_SOURCE_FILE,
@@ -210,6 +211,7 @@ class ModelDownloadSpec:
     target_subdir: str
     approx_size: str = ""
     allow_patterns: tuple[str, ...] | None = None
+    vulkan: bool = False
 
 
 @dataclass(frozen=True)
@@ -291,20 +293,25 @@ INTEL_OPENVINO_BACKEND = SpeechBackend(
 )
 
 
-def openai_backend(name: str, checkpoint: openai_models.Checkpoint, size: str) -> SpeechBackend:
+def openai_backend(name: str, checkpoint: openai_models.Checkpoint, size: str, *, vulkan=False) -> SpeechBackend:
     target = f"models/{name}"
+    key = name.replace("openai-", "vulkan-") if vulkan else name
     return SpeechBackend(
-        key=name, label=model_picker.OPTIONS[name].name,
+        key=key, label=model_picker.OPTIONS[key].name,
         imports={"ctranslate2": "ctranslate2", "tokenizers": "tokenizers", "numpy": "numpy"},
-        model_downloads=(ModelDownloadSpec(name, checkpoint.model_id, target, size),),
-        config_overrides={"whisper_model_dir": target, "device": "cpu", "compute_type": "int8"},
-        note="Downloads the official OpenAI checkpoint and converts it on this PC.",
+        model_downloads=(ModelDownloadSpec(name, checkpoint.model_id, target, size, vulkan=vulkan),),
+        config_overrides={"whisper_model_dir": target, "device": "vulkan" if vulkan else "cpu",
+                          "compute_type": "float16" if vulkan else "int8"},
+        note=("Installs the verified NuGet Vulkan runtime and converts one OpenAI download for GPU and CPU."
+              if vulkan else "Downloads the official OpenAI checkpoint and converts it on this PC."),
     )
 
 
 TURBO_BACKEND = openai_backend("openai-turbo", openai_models.TURBO, "1.62 GB")
 SMALL_BACKEND = openai_backend("openai-small-en", openai_models.SMALL, "484 MB")
-MODEL_CHOICES = (TURBO_BACKEND, SMALL_BACKEND, CPU_BACKEND, INTEL_OPENVINO_BACKEND)
+VULKAN_TURBO = openai_backend("openai-turbo", openai_models.TURBO, "1.66 GB", vulkan=True)
+VULKAN_SMALL = openai_backend("openai-small-en", openai_models.SMALL, "523 MB", vulkan=True)
+MODEL_CHOICES = (VULKAN_TURBO, VULKAN_SMALL, TURBO_BACKEND, SMALL_BACKEND, CPU_BACKEND, INTEL_OPENVINO_BACKEND)
 
 
 def setup_install_summary(package_root: Path | None = None) -> str:
@@ -439,11 +446,17 @@ _install_backend: SpeechBackend | None = None
 
 
 def choose_default_backend(vendors: Iterable[GpuVendor] | None = None) -> SpeechBackend:
-    """Select the hardware engine family. The picker refines CPU choices using RAM and thread count."""
+    """Select the engine family. The picker also considers verified local models."""
     if os.environ.get(FORCE_CPU_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
         return CPU_BACKEND
-    if GpuVendor.INTEL in (detect_gpu_vendors() if vendors is None else vendors):
+    vendors = list(detect_gpu_vendors() if vendors is None else vendors)
+    if GpuVendor.INTEL in vendors:
         return INTEL_OPENVINO_BACKEND
+    if GpuVendor.AMD in vendors:
+        pc = model_picker.detect_hardware(detect_windows_gpu_names(), False)
+        key, _ = model_picker.recommendation(pc)
+        if pc.amd_gpu:
+            return next(b for b in MODEL_CHOICES if b.key == key)
     return CPU_BACKEND
 
 
@@ -453,7 +466,12 @@ def configured_backend(root: Path) -> SpeechBackend | None:
     if folder is None:
         return CPU_BACKEND
     repo = model_integrity.managed_model_repo(folder, root)
-    return next((b for b in MODEL_CHOICES if b.model_downloads[0].repo_id == repo), None)
+    matches = [b for b in MODEL_CHOICES if b.model_downloads[0].repo_id == repo]
+    for backend in matches:
+        if config_uses_backend(root, backend):
+            return backend
+    # Older CPU configs may have no explicit device.
+    return next((b for b in matches if not b.model_downloads[0].vulkan), None)
 
 
 def set_install_backend(backend: SpeechBackend | None) -> None:
@@ -1280,7 +1298,7 @@ def apply_backend_config(config_path: Path, backend: SpeechBackend | None = None
         if (raw.get("chunk_seconds"), raw.get("overlap_seconds")) in ((8, 1), (5, 0.5), (10, 1)):
             raw.update(chunk_seconds=15.0, overlap_seconds=1.5)
     raw.update(backend.config_overrides)
-    if backend in (SMALL_BACKEND, CPU_BACKEND):
+    if backend in (SMALL_BACKEND, VULKAN_SMALL, CPU_BACKEND):
         raw["language"] = "en"
     fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=".config-", suffix=".tmp")
     try:
@@ -1436,6 +1454,13 @@ def verify_model_digests(folder: Path, repo_id: str) -> list[str]:
     return model_integrity.verify_files(folder, model_manifest_entry(repo_id))
 
 
+def verify_install_files(folder: Path, spec: ModelDownloadSpec) -> list[str]:
+    problems = verify_model_digests(folder, spec.repo_id)
+    if spec.vulkan and not problems:
+        return vulkan_assets.verify_vulkan(folder, model_manifest_entry(spec.repo_id))
+    return problems
+
+
 def _configured_model_dir(root: Path) -> Path | None:
     try:
         raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
@@ -1505,6 +1530,8 @@ def missing_model_setup_message(missing_models: list[str]) -> str:
 
 
 def setup_error_card_message(message: str) -> str:
+    if "Vulkan runtime from NuGet unavailable" in message:
+        return "Could not install the NuGet Vulkan runtime. Choose the OpenAI CPU option or retry."
     if "403" in message and "model download" in message.lower():
         return "The model host denied access (HTTP 403). Choose another model or contact IT."
     if "CERTIFICATE_VERIFY_FAILED" in message.upper():
@@ -1810,7 +1837,7 @@ def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | N
         if model_name and not _model_folder_ready_at(target, model_name):
             raise RuntimeError(f"Copied model failed validation in {target}")
         if spec is not None:
-            problems = verify_model_digests(target, spec.repo_id)
+            problems = verify_install_files(target, spec)
             if problems:
                 raise RuntimeError(f"Installed model failed verification: {problems[:5]}")
             write_model_source(target, spec.repo_id, model_manifest_entry(spec.repo_id)["revision"])
@@ -1950,7 +1977,7 @@ def reusable_model(root: Path, spec: ModelDownloadSpec) -> bool:
         return False
     repo, revision = read_model_source_details(target)
     approved = model_manifest_entry(spec.repo_id)["revision"]
-    if repo != spec.repo_id or revision not in (None, approved) or verify_model_digests(target, spec.repo_id):
+    if repo != spec.repo_id or revision not in (None, approved) or verify_install_files(target, spec):
         return False
     if revision is None:
         write_model_source(target, spec.repo_id, approved)
@@ -1964,7 +1991,10 @@ def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_ev
         raise RuntimeError("OpenAI checkpoint does not match the approved revision.")
     # Download + conversion coexist until validation. Copy to the app may be on another volume.
     output_bytes = 820_000_000 if checkpoint is openai_models.TURBO else 250_000_000
-    if (shutil.disk_usage(staging).free < checkpoint.size + output_bytes
+    if spec.vulkan:
+        output_bytes += checkpoint.size + 60_000_000
+    peak = max(checkpoint.size + output_bytes, 2 * output_bytes if root.drive == staging.drive else 0)
+    if (shutil.disk_usage(staging).free < peak
             or shutil.disk_usage(root).free < output_bytes):
         raise RuntimeError(f"Insufficient disk space for {spec.repo_id}. Free space or choose another model.")
     configure_download_tls(root)
@@ -1980,11 +2010,18 @@ def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_ev
 
     source = staging / (checkpoint.name + ".pt")
     try:
+        if spec.vulkan:
+            detail = "Installing verified Whisper.net Vulkan runtime from NuGet (39 MB)..."
+            on_event(PipProgressEvent("Preparing AMD GPU", detail, 0, detail))
+            try:
+                vulkan_assets.install_runtime(staging, find_local_ca_bundle(root))
+            except Exception as exc:
+                raise RuntimeError(f"Vulkan runtime from NuGet unavailable. Choose a CPU model or retry. {exc}") from exc
         openai_models.download(checkpoint, source, report, find_local_ca_bundle(root))
         detail = "Checking SHA-256 and converting Whisper on this PC..."
         on_event(PipProgressEvent("Converting model", detail, 85, detail))
         recipe = resource_root(installer_source_root()) / (checkpoint.name + ".zlib")
-        openai_models.convert(checkpoint, source, staging, recipe, entry["recipe_sha256"])
+        openai_models.convert(checkpoint, source, staging, recipe, entry["recipe_sha256"], vulkan=spec.vulkan)
     finally:
         source.unlink(missing_ok=True)
     return str(staging)
@@ -2019,7 +2056,11 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
         end_progress = int((index / total) * 100)
         direct = spec.repo_id in openai_models.CHECKPOINTS
         if direct:
-            returned_path = stage_openai_model(root, spec, staging, on_event)
+            try:
+                returned_path = stage_openai_model(root, spec, staging, on_event)
+            except Exception:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
         else:
             if downloader is None:
                 with online_huggingface_download_env(root):
@@ -2046,7 +2087,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
         verify_downloaded_model(root, spec, staging, returned_path)
         check_detail = f"Checking {spec.repo_id} files against approved digests"
         on_event(PipProgressEvent("Verifying model", check_detail, end_progress, check_detail))
-        problems = verify_model_digests(staging, spec.repo_id)
+        problems = verify_install_files(staging, spec)
         if problems:
             shutil.rmtree(staging, ignore_errors=True)
             raise RuntimeError(
@@ -2434,7 +2475,7 @@ def style_setup_button(button) -> None:
     button.bind("<Leave>", lambda _event: set_colors(SETUP_BUTTON_LIGHT, SETUP_BUTTON_TEXT), add="+")
 
 
-def run_bootstrap() -> int:
+def run_bootstrap(*, show_setup: bool = False) -> int:
     root = runtime_root()
     package_root = installer_source_root()
     splash = None
@@ -2460,7 +2501,7 @@ def run_bootstrap() -> int:
     setup_missing = not (root / SETUP_MARKER).exists()
     models_missing = not custom_model and any(value == BootstrapStatus.MISSING for value in model_folder_status(root).values())
     repairs = not custom_model and bool(model_upgrades_available(root))
-    if not (missing_packages or setup_missing or models_missing or repairs):
+    if not (show_setup or missing_packages or setup_missing or models_missing or repairs):
         update_startup_splash(splash, splash_status, "Dependencies ready.")
         return launch_gui(root, splash, splash_status)
 
@@ -2471,6 +2512,8 @@ def run_bootstrap() -> int:
     if not custom_model:
         for candidate in (current, *(b for b in MODEL_CHOICES if b is not current)):
             if candidate is INTEL_OPENVINO_BACKEND and not pc.intel_gpu:
+                continue
+            if candidate.model_downloads[0].vulkan and not pc.amd_gpu:
                 continue
             if reusable_model(root, candidate.model_downloads[0]):
                 installed = candidate.key
@@ -2597,13 +2640,15 @@ def run_bootstrap() -> int:
         if custom_model:
             description = "Keep custom model"
         else:
-            download = "Already installed" if installed == backend.key else f"{spec.approx_size} download"
+            available = model_picker.already_installed(backend.key, installed)
+            download = "Already installed" if available else f"{spec.approx_size} download"
             info = model_picker.OPTIONS[backend.key]
             description = f"{download}   ·   {info.model_size} on disk   ·   {spec.target_subdir}"
-            if installed != backend.key:
+            if not available:
                 description += f"\nAllow about {info.setup_space} for setup including temporary files."
                 if spec.repo_id in openai_models.CHECKPOINTS:
-                    description += " This model requires no connection to Hugging Face."
+                    description += (" Includes the NuGet GPU runtime and CPU fallback." if spec.vulkan
+                                    else " This model requires no connection to Hugging Face.")
         selection_detail.set(f"{description}\nPackages: {packages}\nInstall path: {root}")
 
     if custom_model:
@@ -3382,6 +3427,10 @@ def run_bootstrap() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--vulkan-worker":
+        import vulkan_worker
+
+        raise SystemExit(vulkan_worker.main())
     if len(sys.argv) > 1 and sys.argv[1] == "--decode-worker":
         # Portable (PyInstaller) build: file_transcriber starts this executable again as the audio decoder.
         import audio_decode_worker

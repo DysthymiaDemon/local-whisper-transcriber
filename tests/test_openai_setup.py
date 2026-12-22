@@ -175,7 +175,8 @@ class ModelTests(unittest.TestCase):
         self.assertEqual((target / "previous").read_text(), "original")
 
     def test_persistence_and_custom_folder(self):
-        for b in (setup.INTEL_OPENVINO_BACKEND, setup.TURBO_BACKEND, setup.SMALL_BACKEND, setup.CPU_BACKEND):
+        for b in (setup.INTEL_OPENVINO_BACKEND, setup.VULKAN_TURBO, setup.TURBO_BACKEND,
+                  setup.VULKAN_SMALL, setup.SMALL_BACKEND, setup.CPU_BACKEND):
             setup.apply_backend_config(self.config, b)
             self.assertIs(setup.configured_backend(self.root), b)
             self.assertTrue(setup.config_uses_backend(self.root, b))

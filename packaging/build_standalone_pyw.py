@@ -167,6 +167,7 @@ def show_error(title: str, message: str) -> None:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--init-only", action="store_true")
+    parser.add_argument("--setup", action="store_true", help="Open the speech model picker again")
     parser.add_argument("--install-root")
     return parser.parse_args(argv)
 
@@ -195,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from bootstrap_launcher import run_bootstrap
 
-    return run_bootstrap()
+    return run_bootstrap(show_setup=args.setup)
 
 
 if __name__ == "__main__":

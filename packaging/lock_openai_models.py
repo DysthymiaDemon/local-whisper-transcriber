@@ -1,4 +1,4 @@
-"""Developer-only. Build reviewed conversion recipes and pin the final CTranslate2 hashes.
+"""Developer-only. Build reviewed conversion recipes and pin CTranslate2 and whisper.cpp hashes.
 
 Use the app's locked dependencies plus torch 2.16.0, tiktoken 0.14.0 and
 openai-whisper 20250625. Pass a directory containing the two official .pt files.
@@ -112,9 +112,11 @@ def main():
         digest = file_sha256(recipe)
         with tempfile.TemporaryDirectory(dir=args.directory) as tmp:
             output = Path(tmp)
-            convert(checkpoint, source, output, recipe, digest)
-            files = {f.name: file_sha256(f) for f in output.iterdir()}
-        manifest[checkpoint.model_id] = dict(revision=checkpoint.digest, recipe_sha256=digest, files=files)
+            convert(checkpoint, source, output, recipe, digest, vulkan=True)
+            files = {f.name: file_sha256(f) for f in output.iterdir() if f.is_file()}
+            ggml = file_sha256(output / "vulkan" / "ggml.bin")
+        manifest[checkpoint.model_id] = dict(revision=checkpoint.digest, recipe_sha256=digest,
+                                              vulkan_sha256=ggml, files=files)
         print(checkpoint.name, files)
     if not args.recipes_only:
         path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

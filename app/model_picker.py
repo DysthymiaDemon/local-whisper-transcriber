@@ -5,6 +5,7 @@ import ctypes
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 
@@ -15,6 +16,11 @@ class Hardware:
     ram_gib: int
     adapters: tuple[str, ...]
     force_cpu: bool = False
+    vulkan_loader: bool = False
+
+    @property
+    def amd_gpu(self) -> bool:
+        return self.vulkan_loader and not self.force_cpu and any("radeon" in n.lower() for n in self.adapters)
 
     @property
     def intel_gpu(self) -> bool:
@@ -44,11 +50,21 @@ def detect_hardware(adapters: list[str], force_cpu: bool) -> Hardware:
                 memory.value = 0
         except (AttributeError, OSError):
             pass
-    return Hardware(cpu, os.cpu_count() or 0, int(memory.value // 2**20), tuple(adapters), force_cpu)
+    loader = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll"
+    return Hardware(cpu, os.cpu_count() or 0, int(memory.value // 2**20), tuple(adapters), force_cpu,
+                    os.name == "nt" and loader.is_file())
 
 
 def recommendation(pc: Hardware, installed: str | None = None) -> tuple[str, str]:
-    if installed and (installed != "intel-openvino" or pc.intel_gpu):
+    # A reusable CPU model stays available, but should not hide a Radeon upgrade.
+    # Working installations bypass the picker on ordinary launches.
+    if (pc.amd_gpu and not pc.intel_gpu and pc.ram_gib >= 8
+            and not (installed or "").startswith("vulkan-")):
+        if pc.ram_gib >= 16:
+            return "vulkan-turbo", "AMD Radeon and Vulkan detected. Turbo can use the GPU with automatic CPU fallback."
+        return "vulkan-small-en", "AMD Radeon and Vulkan detected. Small English uses less shared memory."
+    if (installed and (installed != "intel-openvino" or pc.intel_gpu)
+            and (not installed.startswith("vulkan-") or pc.amd_gpu)):
         return installed, "Your verified model is ready to use. No model download needed."
     if pc.intel_gpu:
         return "intel-openvino", "Your Intel GPU can run OpenVINO, leaving the CPU available for meetings."
@@ -66,11 +82,18 @@ class Option:
 
 
 OPTIONS = {
+    "vulkan-turbo": Option("Whisper Large V3 Turbo · AMD GPU", "Multilingual with CPU fallback", "2.49 GB", "6 GB"),
+    "vulkan-small-en": Option("Whisper Small English · AMD GPU", "English only with CPU fallback", "780 MB", "2.5 GB"),
     "openai-turbo": Option("Whisper Large V3 Turbo", "Multilingual model for detailed transcription", "817 MB", "3.6 GB"),
     "openai-small-en": Option("Whisper Small English", "English only, faster with some loss of accuracy", "247 MB", "2 GB"),
     "cpu-only": Option("Distil Large V3.5", "English only, high accuracy on CPU", "1.52 GB", "4.3 GB"),
     "intel-openvino": Option("OpenVINO Turbo INT8", "Multilingual model accelerated by Intel graphics", "828 MB", "3.6 GB"),
 }
+
+
+def already_installed(key: str, installed: str | None) -> bool:
+    """A verified Vulkan installation also contains its complete CPU model."""
+    return installed is not None and key in (installed, installed.replace("vulkan-", "openai-"))
 
 
 def build_picker(parent, pc: Hardware, choices, installed: str | None, on_change: Callable, custom=False):
@@ -128,14 +151,17 @@ def build_picker(parent, pc: Hardware, choices, installed: str | None, on_change
 
     for backend in choices:
         key = backend.key
+        vulkan = key.startswith("vulkan-")
+        if vulkan and not pc.amd_gpu:
+            continue
         option = OPTIONS[key]
         detail = option.guidance
         disabled = key == "intel-openvino" and not pc.intel_gpu
         if disabled:
             detail = "CPU-only mode enabled" if pc.force_cpu else "Requires Intel Iris Xe or Arc graphics"
-        provider = "OpenAI" if key.startswith("openai-") else "Hugging Face"
-        device = "Intel GPU" if key == "intel-openvino" else "CPU"
-        download = "Installed" if key == installed else backend.model_downloads[0].approx_size
+        provider = "OpenAI + NuGet" if vulkan else "OpenAI" if key.startswith("openai-") else "Hugging Face"
+        device = "Vulkan" if vulkan else "Intel GPU" if key == "intel-openvino" else "CPU"
+        download = "Installed" if already_installed(key, installed) else backend.model_downloads[0].approx_size
         frame = tk.Frame(panel, highlightthickness=1)
         frame.pack(fill="x", padx=16, pady=5)
         radio = tk.Radiobutton(frame, text=option.name, variable=selected, value=key, command=refresh,

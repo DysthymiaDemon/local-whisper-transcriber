@@ -10,7 +10,7 @@ project_root = Path.cwd()
 app_root = project_root / "app"
 datas = []
 binaries = []
-hiddenimports = ["audio_decode_worker", "win_job"]
+hiddenimports = ["audio_decode_worker", "win_job", "vulkan_worker", "vulkan_model"]
 
 for package in (
     "PySide6",

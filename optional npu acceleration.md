@@ -1,5 +1,7 @@
 # Optional NPU Acceleration
 
+The NPU and CUDA strategy below is exploratory. See [current setup choices](README.md#speech-engine) for shipping engines and the [Radeon benchmark](#radeon-740m-vulkan-benchmark-22-december-2026) for the December GPU decision.
+
 ## Summary
 
 Newer HP laptops with NPUs may accelerate transcription, but not through the current app stack.
@@ -122,15 +124,42 @@ Main app:
 - Do not require user to install drivers manually during setup.
 - If required runtime is missing, log clear reason and use CPU.
 
-## Radeon 740M follow-up (22 December 2026)
+## Radeon 740M Vulkan benchmark (22 December 2026)
 
-Keep Turbo on CPU for this machine. Windows `vulkaninfo --summary` enumerated the integrated Radeon with Vulkan 1.4.329. The installed CTranslate2 4.8.4 wheel reported zero devices via `get_cuda_device_count()`. [CTranslate2 supports Windows ROCm builds](https://opennmt.net/CTranslate2/building_rocm_windows.html) for some AMD GPUs. [AMD's Ryzen Windows support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) does not list the Ryzen 5 PRO 8540U or Radeon 740M. This updates the broader CTranslate2 statement in the October notes below.
+Both Whisper Large V3 Turbo and Small English completed offline transcription on the integrated Radeon 740M. This was a separate test of [whisper.cpp with Vulkan](https://github.com/ggml-org/whisper.cpp#vulkan-gpu-support). The updated launcher now offers both AMD options with automatic CPU fallback.
 
-The [CPU Turbo benchmark](docs/offline_setup.md#verification-notes) kept up with the live interval. The October DirectML measurements for Tiny and Small timed the encoder only. No complete GPU speed comparison is available. [whisper.cpp with Vulkan](https://github.com/ggml-org/whisper.cpp#vulkan-gpu-support) is a separate engine and remains untested here.
+The [per-window timings](docs/radeon-740m-vulkan-2026-12-22.csv) compare the same 240-second audio sample on each engine. The app's CPU baseline was remeasured on the same day. Each full run processed 18 overlapping windows.
+
+| Model | Engine | Total | Mean per window | Slowest window | Process CPU time |
+|---|---|---:|---:|---:|---:|
+| Turbo | Meeting Scribe CPU INT8 | 115.54 s | 6.42 s | 7.82 s | 797.66 s |
+| Turbo | whisper.cpp Vulkan FP16 | 60.89 s | 3.38 s | 3.51 s | 16.39 s |
+| Small English | Meeting Scribe CPU INT8 | 33.04 s | 1.84 s | 2.15 s | 250.94 s |
+| Small English | whisper.cpp Vulkan FP16 | 21.62 s | 1.20 s | 1.39 s | 8.33 s |
+
+Vulkan processed Turbo 1.90 times as fast as the app's CPU engine and Small English 1.53 times as fast. Both cleared the earlier 1.5 times performance target on this sample. Process CPU time sums user and kernel time across threads during decoding. It can exceed elapsed time and excludes GPU work. The slowest Vulkan window finished well within the 13.5-second live interval.
+
+All 72 measured windows returned text. After lowercasing, removing punctuation and normalizing the spoken numbers two and nine, the CPU and Vulkan outputs matched on 12 of 18 Turbo windows and 16 of 18 Small English windows. Differences included clipped phrases near window edges. This compares the outputs with each other. Accuracy on real meetings, battery use, sustained temperatures and simultaneous video calls remain untested.
+
+To isolate the GPU's effect, we repeated the first three windows of each model in whisper.cpp with the same FP16 files and the GPU disabled. Turbo averaged 3.35 s per window on Vulkan and 12.79 s on CPU (3.82× faster). Small English averaged 1.23 s on Vulkan and 2.64 s on CPU (2.14× faster). Normalized words matched on all six pairs. The six extra CPU rows in the CSV are excluded from the full-run totals.
+
+The [integrated app checks](docs/offline_setup.md#verification-notes) covered verified downloads, saved audio, a live queue, worker failure, a timeout and damaged libraries. Fresh setup on the tested machine recommends Vulkan Turbo. The launcher downloads the MIT-licensed native package from NuGet only when selected. It ships no native GPU binaries or model weights. Test long meetings, hardware device loss, additional adapters and other driver versions before wider deployment.
+
+### Test conditions
+
+- Windows, Ryzen 5 PRO 8540U, 32 GB RAM, integrated Radeon 740M, AMD driver 32.0.22050.4002. Windows `vulkaninfo --summary` reported Vulkan 1.4.329. No driver changes.
+- The [Whisper.net.Runtime.Vulkan 1.9.6 package](https://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.6) supplied the Windows x64 native libraries. Verified the NuGet catalog SHA-512 before loading them. The downloaded package SHA-256 was `d2fcb589269d1a70ae164f1402adba977aad3504579dfb50fe993674527be11e`. The native library identified itself as `1.9.6-dev`.
+- Used the same [pinned OpenAI checkpoints](app/openai_models.py) on both paths. Locally converted the verified tensor slices to the [whisper.cpp model format](https://github.com/ggml-org/whisper.cpp/blob/v1.9.6/models/convert-pt-to-ggml.py) with OpenAI's mel filters and token ranks. The app's own conversion and all five output hashes were checked separately for each CPU model.
+- Used the same 240 seconds of locally synthesized English speech for every full run, with two Windows speech voices, 16 kHz mono audio, 15-second windows and 1.5 seconds of overlap. Each run used eight CPU threads, English greedy decoding, independent windows, no VAD and one untimed warm-up. Times include transcription through text output. They exclude downloads, conversion, model load, warm-up and audio capture.
+- The runtime selected `Vulkan0` on AMD Radeon and placed the models there. Windows GPU Engine counters for the benchmark processes independently confirmed computation. Compute utilization averaged 95.7% for 44 Turbo samples and 81.5% for 15 Small English samples during active transcription. These are samples taken about once a second during back-to-back processing.
+
+### Compatibility
+
+The installed CTranslate2 4.8.4 wheel reported zero devices via `get_cuda_device_count()`. [CTranslate2 supports Windows ROCm builds](https://opennmt.net/CTranslate2/building_rocm_windows.html) for some AMD GPUs. [AMD's Ryzen Windows support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) does not list the Ryzen 5 PRO 8540U or Radeon 740M. Vulkan uses a different runtime from the October DirectML test below.
 
 ## AMD Radeon GPU Spike (2026-10-28)
 
-Result: not shipped. AMD laptops stay on the CPU model.
+Historical result for DirectML only. The December Vulkan test supersedes the earlier CPU recommendation.
 
 Machine: Ryzen 5 PRO 8540U with Radeon 740M (RDNA3 integrated GPU, 4 compute units, 512 MB dedicated memory), Python 3.13.
 

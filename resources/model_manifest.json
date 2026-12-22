@@ -44,7 +44,8 @@
       "vocabulary.json": "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"
     },
     "recipe_sha256": "018ffe22f10aa91dced30b17050e7725aac5d13d191201d62a49cfcf2bfd6aad",
-    "revision": "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a"
+    "revision": "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a",
+    "vulkan_sha256": "637710917411ece663d79983c3b1c5182a1babc2f312a803e1aab225a464969a"
   },
   "openai/whisper-small.en": {
     "files": {
@@ -55,6 +56,7 @@
       "vocabulary.json": "8ea31a1b0db3695a4b3b29f687490defa685cba83be996dc8f06b8f773944587"
     },
     "recipe_sha256": "6f8720571d8fdd69cfd2b4ff78699a4bd76a1920c09947f4f15fd52c2ba42e36",
-    "revision": "f953ad0fd29cacd07d5a9eda5624af0f6bcf2258be67c92b79389873d91e0872"
+    "revision": "f953ad0fd29cacd07d5a9eda5624af0f6bcf2258be67c92b79389873d91e0872",
+    "vulkan_sha256": "e847b907a45aca0a0f030d168a4f66bc91ca73e7f92d334f7e767011686e0ca7"
   }
 }

@@ -261,6 +261,9 @@ class FileTranscriptionWorker:
                 total = decoded.duration
                 self.callback("status", {"message": "Loading local Whisper model"})
                 model = load_whisper_model(self.config)
+                fallback = getattr(model, "fallback_reason", "")
+                if fallback:
+                    self.callback("model_fallback", {"message": fallback})
                 if not self.cancelled.is_set():
                     self.callback("status", {"message": "Transcribing saved recording"})
                 duplicates = DuplicateSuppressor(self.config.overlap_seconds + 0.5)
@@ -274,6 +277,9 @@ class FileTranscriptionWorker:
                         word_timestamps=False, beam_size=1, condition_on_previous_text=False,
                         no_speech_threshold=0.6, log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
                     )
+                    if getattr(model, "fallback_reason", "") != fallback:
+                        fallback = model.fallback_reason
+                        self.callback("model_fallback", {"message": fallback})
                     for segment in segments:
                         text = getattr(segment, "text", "").strip()
                         begin = start + float(getattr(segment, "start", 0.0))

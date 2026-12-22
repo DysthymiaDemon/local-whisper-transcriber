@@ -4,7 +4,7 @@ Meeting Scribe is a Windows desktop app that transcribes meetings on your own la
 
 It is built for managed corporate Windows 11 laptops:
 
-- The internet is used only while setup installs Python packages and downloads the speech model.
+- Setup uses the internet for Python packages, the selected speech model and the optional AMD Vulkan runtime.
 - After setup, the app makes no network connections of its own and blocks network calls from its Python code. Audio, transcripts and models stay on the laptop, unless you choose files on a network share. Native libraries are outside that block; see [Network policy](#network-policy).
 - Everything you launch is plain Python (`.pyw`). The app does not need `.cmd`, `.bat` or PowerShell scripts, which managed laptops usually block.
 - No admin rights are needed.
@@ -56,8 +56,10 @@ Setup shows the processor, logical thread count, installed RAM and detected grap
 
 | Model | Suggested when | Engine | Model download | Installed model |
 |---|---|---|---|---|
-| Existing verified model | Already available and compatible | As installed | None | Unchanged |
+| Existing verified model | Compatible and already available, except for the Radeon upgrade below | As installed | None | Unchanged |
 | OpenVINO Turbo INT8 | Intel Iris Xe or Arc detected | Intel GPU | Hugging Face, 828 MB | 828 MB |
+| Whisper Large V3 Turbo · AMD GPU | Radeon, Windows Vulkan loader and at least 16 GB RAM | Vulkan FP16 with CPU fallback | OpenAI + NuGet, 1.66 GB | 2.49 GB |
+| Whisper Small English · AMD GPU | Radeon, Windows Vulkan loader and 8 to 15 GB RAM | Vulkan FP16 with CPU fallback | OpenAI + NuGet, 523 MB | 780 MB |
 | Whisper Large V3 Turbo | Known CPU, at least 8 logical threads and 16 GB RAM | CPU | OpenAI, 1.62 GB | 817 MB |
 | Whisper Small English | Lower or unknown CPU specifications | CPU | OpenAI, 484 MB | 247 MB |
 | Distil Large V3.5 | Manual choice for English | CPU | Hugging Face, 1.52 GB | 1.52 GB |
@@ -66,7 +68,17 @@ OpenAI direct downloads come from [OpenAI's Whisper model list](https://github.c
 
 The new options default to English. Turbo also supports multilingual transcription with `"language": null`. Small English and Distil are English only. Keep about 3.6 GB free for a new Turbo setup or 2 GB for Small English, including temporary files. Choose only a source permitted on your network.
 
-On 22 December 2026, the Ryzen 5 PRO 8540U test PC with 32 GB RAM transcribed four minutes of synthetic English speech in 124 seconds with Turbo and 36 seconds with Small English. The slowest Turbo chunk took 10.2 seconds against a 13.5-second live interval. These measurements cover CPU inference with an already loaded model. Actual meeting conditions can vary. See the [verification notes](docs/offline_setup.md#verification-notes).
+### AMD Radeon
+
+On a Radeon PC with Vulkan and at least 8 GB of RAM, setup recommends an AMD GPU option even if a CPU model is already installed. The CPU option stays selectable and marked **Installed**. Opening the app normally keeps your current model. To switch, [reopen setup](#upgrading-an-existing-install) and click **Install**.
+
+Choose **Whisper Large V3 Turbo · AMD GPU** for multilingual meetings or **Whisper Small English · AMD GPU** for faster English transcription. Allow 6 GB or 2.5 GB of free space respectively during setup. Both use one OpenAI checkpoint to prepare two local models. Setup also fetches the [Whisper.net Vulkan runtime](https://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.6) from NuGet. If NuGet is blocked, choose an OpenAI CPU option. Neither path requires Hugging Face model access.
+
+The session header shows **AMD GPU (Vulkan)** after the model loads on the Radeon. If the GPU cannot start, stops responding or fails during transcription, the app switches to **CPU (fallback)** and retries the current audio locally. Stop and restart the model to try Vulkan again. For missing or changed GPU files, reopen setup and reinstall the AMD option. Set `LOCAL_WHISPER_FORCE_CPU=1` before launching to skip Vulkan.
+
+On a Ryzen 5 PRO 8540U with 32 GB RAM and a Radeon 740M, four minutes of synthetic English speech took 60.9 seconds on Vulkan and 115.5 seconds on CPU with Turbo. Small English took 21.6 and 33.0 seconds respectively. See the [benchmark and limitations](optional%20npu%20acceleration.md#radeon-740m-vulkan-benchmark-22-december-2026) and [app verification notes](docs/offline_setup.md#verification-notes). Other Radeon devices and long video calls remain untested.
+
+### Intel graphics
 
 Results on the target i5-1345U laptop with the 15-minute Security Data Platform recording:
 
@@ -85,7 +97,7 @@ Whisper pads every chunk to 30 seconds, so a chunk costs about the same whatever
 
 The speech model is not loaded when the app opens. It starts when you open the recording window, pick a recording to transcribe, or click the red **Start Model** light. Before loading, the app checks every model file against the approved SHA-256 digests, which adds about 1 to 1.5 seconds. If you click **Record** before the light is green, audio is kept and transcribed once the model is ready.
 
-The first start on the GPU compiles the model, which takes about 30 seconds. The compiled model is cached in `models\openvino-whisper\.ov_cache`, so later starts take a few seconds.
+The first start on an Intel GPU compiles the model, which takes about 30 seconds. The compiled model is cached in `models\openvino-whisper\.ov_cache`, so later starts take a few seconds.
 
 If the GPU driver fails, the OpenVINO engine runs the same model on the CPU, and the home screen says so.
 
@@ -96,19 +108,26 @@ To force the CPU engine on an Intel laptop, set the environment variable `LOCAL_
 Setup checks that the model folder is complete. The app never loads a partial folder, because faster-whisper would otherwise download a missing tokenizer from the internet.
 
 - **CPU model:** `model.bin`, `config.json`, `tokenizer.json`, and `vocabulary.json` or `vocabulary.txt`. Models with 128 mel bins, such as distil-large-v3.5, also need `preprocessor_config.json`; setup always downloads it.
-- **GPU model:** the OpenVINO encoder, decoder, tokenizer and detokenizer `.xml` and `.bin` files.
+- **Intel GPU** uses the OpenVINO encoder, decoder, tokenizer and detokenizer `.xml` and `.bin` files.
+- **AMD GPU** uses a `vulkan` subfolder with `ggml.bin` and five verified libraries alongside the complete CPU model.
 
 ### Upgrading an existing install
 
 Working installations keep their selected model and open offline. An existing install with an incomplete download opens the picker. Setup offers repair if it cannot verify a managed model. Changes to a model detected at load time require reopening the launcher.
 
-The picker keeps each model in a separate folder. Setup verifies a replacement before saving the new selection. It preserves capture preferences, transcript location and any custom model folder. To reopen setup manually, close the app, rename `OfflineMeetingTranscriber\.setup_complete` to `.setup_complete.backup` and reopen the launcher. Select a model and click **Install**. You can restore the original marker if you cancel.
+To change models, close the app. Open Command Prompt in the folder containing the updated launcher and run the following command.
+
+```bat
+py -3.13 "Open Offline Meeting Transcriber.pyw" --setup
+```
+
+Select a model and click **Install**. Setup verifies the replacement before saving the selection. It preserves capture preferences, transcript location and custom model paths. AMD and CPU options for the same OpenAI model share a folder. Enabling AMD from a CPU-only installation requires downloading the original checkpoint again. Switching back to CPU reuses the installed fallback.
 
 ## Network policy
 
 | Phase | Network use |
 |---|---|
-| Setup, after you click **Install** | `pip` downloads the exact wheels listed in `resources\requirements.lock.txt`, plus `resources\requirements-openvino.lock.txt` on Intel GPU laptops. OpenAI models download via HTTPS from `openaipublic.azureedge.net`. Distil and OpenVINO use pinned Hugging Face commits without a login token. Only the chosen model is requested. |
+| Setup, after you click **Install** | `pip` downloads the exact wheels listed in `resources\requirements.lock.txt`, plus `resources\requirements-openvino.lock.txt` on Intel GPU laptops. OpenAI models download via HTTPS from `openaipublic.azureedge.net`. AMD GPU choices also use `api.nuget.org` for the Vulkan runtime. Distil and OpenVINO use pinned Hugging Face commits without a login token. Only the chosen model is requested. |
 | Setup window open, before **Install** | None. |
 | Running the app | None from the app. Python network calls are blocked. Native libraries and network-share paths are outside that block (see the limits below). |
 
@@ -129,6 +148,8 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 ### What setup and the app check
 
+For AMD, setup verifies the NuGet package SHA-256 before extracting only the five named x64 libraries. The [GPU worker](app/vulkan_worker.py) checks [each library hash](app/vulkan_assets.py) and the GPU model hash again before loading. Custom folders cannot supply native libraries to this worker.
+
 - **Packages:** every package, including dependencies, is pinned to one version and one SHA-256 hash in the `.lock.txt` files. pip installs with `--require-hashes --only-binary=:all: --no-deps`, so it refuses a changed file, anything built from source, and any package not in the lock. OpenVINO's telemetry package (`openvino-telemetry`) is deliberately left out. Only OpenVINO's model converter uses it, and this app never runs the converter. Setup also deletes it from older installs.
 - **Models** use `resources\model_manifest.json`. For OpenAI, setup checks the checkpoint length and SHA-256, verifies the packaged conversion data, then reads only the specified numeric tensor slices. It never deserializes the checkpoint pickle. The tokenizer and conversion data ship with the launcher, including [OpenAI's license](resources/OpenAI-Whisper-LICENSE.txt). Setup checks the converted files against independently recorded hashes before activating them. For Hugging Face, it checks files from the pinned revision. All four managed folders are checked on every fresh load, including their `MODEL_SOURCE.json` marker. The folder determines the approved model.
 - **Not covered by the model check:** the compiled GPU cache (`.ov_cache`), a model folder you set yourself under **Advanced** (it loads unchecked, and the log says so), and installed packages after setup. These rely on Windows folder permissions on the app folder.
@@ -138,7 +159,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `beb581527f67018fbf94cd76444ccacd82ce830a1645a02ed5156f82760f9c8f`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `3c9917de1b262451554a4ce5e2b2a46d6ed264412cb5c03e55839d1750a58772`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 

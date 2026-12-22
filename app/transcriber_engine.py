@@ -11,7 +11,7 @@ import time
 import warnings
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import ceil, log, pi
 from pathlib import Path
 from types import SimpleNamespace
@@ -381,7 +381,7 @@ def default_cpu_thread_count(cpu_count: int | None = None) -> int:
 
 
 def effective_cpu_threads(configured_threads: int, device: str) -> int:
-    if device.lower() != "cpu":
+    if device.lower() not in ("cpu", "vulkan"):
         return 0
     if configured_threads > 0:
         return int(configured_threads)
@@ -1350,6 +1350,9 @@ class MeetingTranscriberEngine:
             if not whisper_model_is_loaded(self.config):
                 self._emit("log", {"message": "Loading Whisper model..."})
             model = self._load_whisper_model()
+            fallback = getattr(model, "fallback_reason", "")
+            if fallback:
+                self._emit("model_fallback", {"message": fallback})
             self._emit("log", {"message": "Whisper model ready"})
         except Exception as exc:
             # Without a model nothing can be transcribed; stop capturing instead of queueing audio forever.
@@ -1400,6 +1403,9 @@ class MeetingTranscriberEngine:
                     log_prob_threshold=-1.0,
                     compression_ratio_threshold=2.4,
                 )
+                if getattr(model, "fallback_reason", "") != fallback:
+                    fallback = model.fallback_reason
+                    self._emit("model_fallback", {"message": fallback})
                 for segment in segments:
                     text = getattr(segment, "text", "").strip()
                     if not transcription_segment_is_usable(segment, text):
@@ -1527,6 +1533,8 @@ def unload_whisper_model(config: EngineConfig) -> bool:
         _warmed_models.discard(key)
         _verified_models.pop(key, None)
     unloaded = model is not None
+    if key[1] == "vulkan" and unloaded:
+        model.close()
     del model
     gc.collect()
     return unloaded
@@ -1534,6 +1542,9 @@ def unload_whisper_model(config: EngineConfig) -> bool:
 
 def clear_whisper_model_cache() -> None:
     with _model_cache_lock:
+        for key, model in _model_cache.items():
+            if key[1] == "vulkan":
+                model.close()
         _model_cache.clear()
         _warmed_models.clear()
         _verified_models.clear()
@@ -1543,6 +1554,16 @@ def _create_whisper_model(config: EngineConfig) -> Any:
     if not Path(config.whisper_model_dir).is_dir():
         raise FileNotFoundError(f"Whisper model folder not found: {config.whisper_model_dir}")
     device = config.device.strip()
+    if device.lower() == "vulkan":
+        from model_integrity import verify_managed_model
+        from vulkan_model import VulkanModel
+
+        def load_cpu():
+            # A device can fail hours after preload. Recheck before opening the CPU files.
+            verify_managed_model(config.whisper_model_dir)
+            return _create_whisper_model(replace(config, device="cpu", compute_type="int8"))
+
+        return VulkanModel(Path(config.whisper_model_dir), effective_cpu_threads(config.cpu_threads, device), load_cpu)
     if device.lower().startswith("openvino"):
         _, _, openvino_device = device.partition(":")
         return OpenVinoWhisperModel(config.whisper_model_dir, openvino_device or "GPU", config.language)

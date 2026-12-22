@@ -1,4 +1,4 @@
-"""Install pinned OpenAI Whisper checkpoints as local CTranslate2 models.
+"""Install pinned OpenAI Whisper checkpoints for CTranslate2 and optionally whisper.cpp.
 
 The release tool records tensor offsets and tokenizer data. Setup never imports
 PyTorch, deserializes a pickle, extracts an archive, or trusts remote metadata.
@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import ssl
+import struct
 import urllib.request
 import zlib
 from dataclasses import dataclass
@@ -41,28 +42,32 @@ CHECKPOINTS = {c.model_id: c for c in (TURBO, SMALL)}
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
-        raise RuntimeError("Unexpected redirect from the OpenAI model server. Check your network policy.")
+        raise RuntimeError("Unexpected download redirect. Check your network policy.")
 
 
 def download(checkpoint: Checkpoint, path: Path, progress: Callable[[int], None], ca_bundle=None) -> None:
+    download_exact(checkpoint.url, checkpoint.size, path, progress, ca_bundle)
+
+
+def download_exact(url: str, expected: int, path: Path, progress: Callable[[int], None], ca_bundle=None) -> None:
     context = ssl.create_default_context()
     if ca_bundle:
         context.load_verify_locations(cafile=str(ca_bundle))
     opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=context))
-    with opener.open(checkpoint.url, timeout=60) as response:
+    with opener.open(url, timeout=60) as response:
         size = response.headers.get("Content-Length")
-        if response.status != 200 or (size and int(size) != checkpoint.size):
-            raise RuntimeError("OpenAI returned an unexpected download size or status. Check your network policy.")
+        if response.status != 200 or (size and int(size) != expected):
+            raise RuntimeError("Unexpected download size or status. Check your network policy.")
         count = 0
         with path.open("xb") as out:
             while block := response.read(1024 * 1024):
                 count += len(block)
-                if count > checkpoint.size:
-                    raise RuntimeError("OpenAI model exceeds its approved size.")
+                if count > expected:
+                    raise RuntimeError("Download exceeds its approved size.")
                 out.write(block)
                 progress(count)
-        if count != checkpoint.size:
-            raise RuntimeError("Incomplete OpenAI model download. Please retry.")
+        if count != expected:
+            raise RuntimeError("Incomplete download. Please retry.")
 
 
 def check_source(checkpoint: Checkpoint, path: Path) -> None:
@@ -114,7 +119,43 @@ def _populate(spec, arrays, np):
         raise ValueError("Unexpected tensors in Whisper conversion recipe")
 
 
-def convert(checkpoint: Checkpoint, source: Path, output: Path, recipe: Path, expected_recipe: str) -> None:
+def _write_ggml(path: Path, filters: Path, data: dict, arrays: dict, np) -> None:
+    """Write whisper.cpp's FP16 format using the same verified tensor map as the CPU model."""
+    if file_sha256(filters) != "7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c":
+        raise RuntimeError("Whisper mel filter resource failed verification.")
+    dims = data["dims"]
+    fields = ("n_vocab", "n_audio_ctx", "n_audio_state", "n_audio_head", "n_audio_layer",
+              "n_text_ctx", "n_text_state", "n_text_head", "n_text_layer", "n_mels")
+    # Reverse the byte-level mapping in packaging/lock_openai_models.py, excluding special tokens.
+    visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    decoder = {chr(i): i for i in visible}
+    decoder.update((chr(256 + j), i) for j, i in enumerate(i for i in range(256) if i not in visible))
+    vocab = json.loads(data["tokenizer"])["model"]["vocab"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as out:
+        out.write(struct.pack("<12i", 0x67676D6C, *(dims[key] for key in fields), 1))
+        with np.load(filters, allow_pickle=False) as archive:
+            mel = archive[f"mel_{dims['n_mels']}"]
+            out.write(struct.pack("<ii", *mel.shape))
+            out.write(mel.astype("<f4").tobytes())
+        out.write(struct.pack("<i", len(vocab)))
+        for token in sorted(vocab, key=vocab.get):
+            raw = bytes(decoder[c] for c in token)
+            out.write(struct.pack("<i", len(raw)))
+            out.write(raw)
+        for name, tensor in arrays.items():
+            bias = name in ("encoder.conv1.bias", "encoder.conv2.bias")
+            if bias:
+                tensor = tensor.reshape(-1, 1)
+            half = tensor.ndim >= 2 and not bias and not name.endswith(".positional_embedding")
+            out.write(struct.pack("<iii", tensor.ndim, len(name), int(half)))
+            out.write(struct.pack(f"<{tensor.ndim}i", *reversed(tensor.shape)))
+            out.write(name.encode("ascii"))
+            np.ascontiguousarray(tensor, dtype="<f2" if half else "<f4").tofile(out)
+
+
+def convert(checkpoint: Checkpoint, source: Path, output: Path, recipe: Path, expected_recipe: str,
+            *, vulkan: bool = False) -> None:
     check_source(checkpoint, source)
     raw = recipe.read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected_recipe:
@@ -137,6 +178,8 @@ def convert(checkpoint: Checkpoint, source: Path, output: Path, recipe: Path, ex
             raise ValueError("Invalid tensor bounds")
         arrays[name] = np.ndarray(shape, dtype="<f2", buffer=mapped, offset=offset,
                                   strides=tuple(s * 2 for s in stride))
+    if vulkan:
+        _write_ggml(output / "vulkan" / "ggml.bin", recipe.with_name("mel_filters.npz"), data, arrays, np)
     _populate(spec, arrays, np)
     tokenizer = Tokenizer.from_str(data["tokenizer"])
     spec.register_vocabulary([tokenizer.id_to_token(i) for i in range(dims["n_vocab"])])

@@ -249,6 +249,7 @@ class MainWindow(QMainWindow):
         centered.addStretch(1)
         layout.addLayout(centered)
         self.model_status_label = QLabel("")
+        self.model_status_label.setWordWrap(True)
         self.model_status_label.setObjectName("modelStatus")
         self.model_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addSpacing(18)
@@ -276,6 +277,9 @@ class MainWindow(QMainWindow):
         top_bar.addSpacing(8)
         top_bar.addWidget(session_title)
         top_bar.addStretch(1)
+        self.acceleration_label = QLabel("")
+        self.acceleration_label.setObjectName("modelStatus")
+        top_bar.addWidget(self.acceleration_label)
         root_layout.addLayout(top_bar)
 
         main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -435,14 +439,17 @@ class MainWindow(QMainWindow):
                         "against the approved model digests that setup uses."
                     },
                 )
-            where ="on the Intel GPU" if config.device.lower().startswith("openvino") else "on the CPU"
+            engine = "Intel GPU" if config.device.lower().startswith("openvino") else "CPU"
+            if config.device.lower() == "vulkan":
+                engine = "AMD GPU (Vulkan)"
             fallback = getattr(model, "fallback_reason", "")
             if isinstance(fallback, str) and fallback:
-                where = "on the CPU (Intel GPU unavailable)"
+                engine = "CPU (fallback)"
                 self.bridge.event.emit("log", {"message": fallback})
             self.bridge.event.emit(
                 "model_status",
-                {"state": MODEL_READY, "message": f"Speech model ready {where} ({seconds:.0f}s to load)"},
+                {"state": MODEL_READY, "engine": engine,
+                 "message": f"Speech model ready on the {engine} ({seconds:.0f}s to load)"},
             )
 
         threading.Thread(target=preload, name="model-start", daemon=True).start()
@@ -494,6 +501,8 @@ class MainWindow(QMainWindow):
         self.record_button.style().polish(self.record_button)
 
     def _set_model_state(self, state: str) -> None:
+        if state != MODEL_READY:
+            self.acceleration_label.clear()
         self.model_button.set_state(state)
         self._refresh_model_controls()
 
@@ -835,11 +844,15 @@ class MainWindow(QMainWindow):
             message = str(payload.get("message", ""))
             self._append_log(message)
             self.status_label.setText("Transcription behind: some audio skipped")
+        elif event_type == "model_fallback":
+            self.acceleration_label.setText("CPU (fallback)")
+            self._set_model_status(str(payload["message"]))
         elif event_type == "model_status":
             message = str(payload.get("message", ""))
             state = payload.get("state")
             self._set_model_status(message)
             if state == MODEL_READY:
+                self.acceleration_label.setText(str(payload.get("engine", "")))
                 was_starting = self.model_button.state == MODEL_STARTING
                 self._set_model_state(MODEL_READY)
                 if was_starting and not self._busy() and self.record_button.isEnabled():
