@@ -1314,66 +1314,41 @@ class BootstrapLauncherTests(unittest.TestCase):
                     return 0
 
             with patch("bootstrap_launcher.subprocess.Popen", FakeProcess):
-                with patch("bootstrap_launcher.apply_windows_cpu_limit", side_effect=lambda process: calls.append("apply") or True):
+                with patch("bootstrap_launcher.apply_windows_cpu_limit", side_effect=lambda process, pct: calls.append(pct) or True):
                     with patch("bootstrap_launcher.close_windows_cpu_limit", side_effect=lambda process: calls.append("close")):
-                        result = run_pip_install(root, lambda event: None, package_root)
+                        result = run_pip_install(root, lambda event: None, package_root, cpu_percent=75)
 
             self.assertEqual(result.code, 0)
-            self.assertEqual(calls, ["apply", "close"])
+            self.assertEqual(calls, [75, "close"])
 
-    def test_full_cpu_button_lifts_cap_on_running_pip_and_skips_later_runs(self):
-        from bootstrap_launcher import run_pip_install
+    def test_setup_slider_can_restore_limits_after_ultra_without_nesting_jobs(self):
+        calls = []
+        kernel = self._setup_cap_kernel32(calls)
+        setup = bootstrap_launcher_module
+        self.assertTrue(setup.apply_setup_cpu_cap(platform_name="win32", kernel32=kernel))
+        for percent in (50, 75, 100, 25):
+            self.assertTrue(setup.change_setup_cpu_limit(percent))
+            self.assertTrue(setup.setup_cpu_cap_active())
+            flags = 0 if percent == 100 else setup.JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | setup.JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+            expected_rate = 0 if percent == 100 else percent * 100
+            self.assertEqual(calls[-1], ("SetInformationJobObject", 1234, flags, expected_rate))
+        self.assertEqual(calls.count(("AssignProcessToJobObject", 1234, 77)), 1)
+        self.assertTrue(setup.release_setup_cpu_cap())
+        self.assertEqual(calls.count(("CloseHandle", 1234)), 1)
 
-        flag_calls = []
-
-        class FakeKernel32:
-            def SetInformationJobObject(self, job, info_class, info_ptr, info_size):
-                info = ctypes.cast(
-                    info_ptr,
-                    ctypes.POINTER(bootstrap_launcher_module.JOBOBJECT_CPU_RATE_CONTROL_INFORMATION),
-                ).contents
-                flag_calls.append((job, info.ControlFlags))
-                return 1
-
+    def test_slider_controls_a_running_pip_fallback_job(self):
         class RunningPip:
             _cpu_limit_job_handle = 4321
 
         process = RunningPip()
         bootstrap_launcher_module.ACTIVE_PIP_PROCESSES.add(process)
         self.addCleanup(bootstrap_launcher_module.ACTIVE_PIP_PROCESSES.discard, process)
-        self.addCleanup(bootstrap_launcher_module.SETUP_CPU_CAP.__setitem__, "enabled", True)
-        real_remove = bootstrap_launcher_module.remove_windows_cpu_limit
-        with patch(
-            "bootstrap_launcher.remove_windows_cpu_limit",
-            side_effect=lambda proc: real_remove(proc, kernel32=FakeKernel32()),
-        ):
-            released = bootstrap_launcher_module.use_full_cpu_for_setup()
-
-        self.assertTrue(released)
-        self.assertEqual(flag_calls, [(4321, 0)])
-
-        with tempfile.TemporaryDirectory() as runtime_tmp, tempfile.TemporaryDirectory() as package_tmp:
-            package_root = Path(package_tmp)
-            (package_root / "resources").mkdir()
-            (package_root / "resources" / "requirements.txt").write_text("example==1.0\n", encoding="utf-8")
-
-            class FakeProcess:
-                def __init__(self, cmd, **kwargs):
-                    self.stdout = iter([])
-
-                def wait(self):
-                    return 0
-
-            with patch("bootstrap_launcher.subprocess.Popen", FakeProcess), patch(
-                "bootstrap_launcher.apply_windows_cpu_limit"
-            ) as apply_limit:
-                run_pip_install(Path(runtime_tmp), lambda event: None, package_root)
-            apply_limit.assert_not_called()
-
-    def test_setup_window_offers_full_cpu_button(self):
-        source = (Path(__file__).resolve().parents[1] / "app" / "bootstrap_launcher.py").read_text(encoding="utf-8")
-
-        self.assertIn('"I am not doing work, use 100% of CPU"', source)
+        with patch("bootstrap_launcher._set_job_cpu_limit", return_value=True) as update:
+            for percent in (100, 50):
+                self.assertTrue(bootstrap_launcher_module.change_setup_cpu_limit(percent))
+                update.assert_called_with(4321, percent)
+            bootstrap_launcher_module.ACTIVE_PIP_PROCESSES.discard(process)
+            self.assertFalse(bootstrap_launcher_module.change_setup_cpu_limit(75))
 
     def test_launch_countdown_uses_triple_size_font(self):
         source = (Path(__file__).resolve().parents[1] / "app" / "bootstrap_launcher.py").read_text(encoding="utf-8")
@@ -1383,7 +1358,8 @@ class BootstrapLauncherTests(unittest.TestCase):
 
     def test_setup_cpu_cap_is_on_by_default(self):
         self.assertEqual(bootstrap_launcher_module.SETUP_CPU_LIMIT_PERCENT, 25)
-        self.assertTrue(bootstrap_launcher_module.SETUP_CPU_CAP["enabled"])
+        from setup_speed import LEVELS
+        self.assertEqual(LEVELS[0][1], bootstrap_launcher_module.SETUP_CPU_LIMIT_PERCENT)
 
     def test_ensure_portable_layout_uses_external_template_root(self):
         with tempfile.TemporaryDirectory() as runtime_tmp, tempfile.TemporaryDirectory() as source_tmp:
@@ -2557,8 +2533,10 @@ class BootstrapLauncherTests(unittest.TestCase):
         self.assertIn('text="Hide install log"', source)
         self.assertIn('text="Launch now"', source)
         self.assertIn("messagebox.askyesno", source)
-        self.assertIn("details_frame.pack_forget()", source)
-        self.assertIn("before=button_row", source)
+        self.assertIn("details_frame.grid_remove()", source)
+        self.assertIn("details_frame.grid(row=5", source)
+        self.assertIn("cpu_slider.grid(row=6", source)
+        self.assertIn("button_row.grid(row=7", source)
         self.assertIn("replace_last=", source)
         self.assertIn("is_live_download_progress", source)
 

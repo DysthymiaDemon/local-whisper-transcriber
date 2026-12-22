@@ -16,8 +16,10 @@ You need Python 3.13 (64-bit). On a managed laptop, install it from the company 
 1. Copy `Open Offline Meeting Transcriber.pyw` to a folder of your choice. If you received the file from someone else rather than from this repository, check it first (see [Checking the launcher](#checking-the-launcher)).
 2. Double-click it. It creates an `OfflineMeetingTranscriber` folder next to itself.
 3. Review **Choose a speech model**. Setup checks this PC locally and preselects a **Recommended** model. You can select another compatible option. If Hugging Face is blocked, select **Whisper Large V3 Turbo** or **Whisper Small English** from **OpenAI**.
-4. Click **Install**. Setup uses the internet for Python packages and the selected model. OpenAI downloads are converted locally. Setup uses at most 25% of the CPU by default. Click **I am not doing work, use 100% of CPU** for faster setup.
+4. Click **Install**. Setup downloads the required packages and selected model, then converts OpenAI models locally. The CPU slider starts at **Light** (25%). Drag it to **Medium** (50%), **High** (75%) or **Ultra** (100%). Ultra removes the setup limit. Actual CPU use depends on the work in progress.
 5. Wait for Meeting Scribe to open. Future launches reuse the verified model offline. If a host denies access, click **Choose another model**, select an allowed source and click **Install** again. **Retry this step** repeats the same download.
+
+You can lower the CPU limit again while setup runs. Press the arrow keys to change levels, **Home** or **↺** to reset, and **End** for Ultra. **Space** or the pause icon toggles the animation without changing CPU use limits. Windows may allow a limit only during package installation. The slider appears while a limit can be adjusted and has no effect on transcription.
 
 ## Using the app
 
@@ -159,7 +161,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `3c9917de1b262451554a4ce5e2b2a46d6ed264412cb5c03e55839d1750a58772`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `148ec3318aa7d4a0c56c690a4f83c0ca05db7da3f5240c282fe4304f1bbf9a0c`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 

@@ -2230,18 +2230,7 @@ def _cpu_capped_job_for(kernel32: Any, process_handle: int, percent: int) -> Any
         job_handle = kernel32.CreateJobObjectW(None, None)
         if not job_handle:
             return None
-        cpu_rate = max(1, min(100, int(percent))) * 100
-        info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(
-            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-            cpu_rate,
-        )
-        configured = kernel32.SetInformationJobObject(
-            job_handle,
-            JobObjectCpuRateControlInformation,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not configured:
+        if not _set_job_cpu_limit(job_handle, percent, kernel32):
             kernel32.CloseHandle(job_handle)
             return None
         assigned = kernel32.AssignProcessToJobObject(job_handle, process_handle)
@@ -2258,10 +2247,14 @@ def _cpu_capped_job_for(kernel32: Any, process_handle: int, percent: int) -> Any
         return None
 
 
-def _lift_job_cpu_cap(job_handle: Any, kernel32: Any | None = None) -> bool:
+def _set_job_cpu_limit(job_handle: Any, percent: int, kernel32: Any | None = None) -> bool:
+    """At 100% disable rate control but keep the job so the user can lower the limit again."""
     try:
         kernel32 = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
-        info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(0, 0)
+        info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION()
+        if percent < 100:
+            info.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+            info.CpuRate = max(1, int(percent)) * 100
         return bool(
             kernel32.SetInformationJobObject(
                 job_handle,
@@ -2272,14 +2265,6 @@ def _lift_job_cpu_cap(job_handle: Any, kernel32: Any | None = None) -> bool:
         )
     except Exception:
         return False
-
-
-def remove_windows_cpu_limit(process: subprocess.Popen, kernel32: Any | None = None) -> bool:
-    """Lift the CPU hard cap on a running process by switching off rate control on its job object."""
-    job_handle = getattr(process, "_cpu_limit_job_handle", None)
-    if not job_handle:
-        return False
-    return _lift_job_cpu_cap(job_handle, kernel32)
 
 
 SETUP_CPU_JOB: dict[str, Any] = {"handle": None, "kernel32": None}
@@ -2331,7 +2316,7 @@ def release_setup_cpu_cap() -> bool:
     if not job_handle:
         return False
     kernel32 = SETUP_CPU_JOB["kernel32"]
-    released = _lift_job_cpu_cap(job_handle, kernel32)
+    released = _set_job_cpu_limit(job_handle, 100, kernel32)
     try:
         (kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)).CloseHandle(job_handle)
     except Exception:
@@ -2357,16 +2342,20 @@ def close_windows_cpu_limit(process: subprocess.Popen, kernel32: Any | None = No
 
 
 ACTIVE_PIP_PROCESSES: set[subprocess.Popen] = set()
-SETUP_CPU_CAP = {"enabled": True}
+_pip_job_lock = threading.Lock()
 
 
-def use_full_cpu_for_setup() -> bool:
-    """User says the laptop is idle: lift the cap now and skip it for the rest of setup (for example Retry)."""
-    SETUP_CPU_CAP["enabled"] = False
-    released = release_setup_cpu_cap()
-    for process in list(ACTIVE_PIP_PROCESSES):
-        released = remove_windows_cpu_limit(process) or released
-    return released
+def change_setup_cpu_limit(percent: int) -> bool:
+    if setup_cpu_cap_active():
+        return _set_job_cpu_limit(SETUP_CPU_JOB["handle"], percent, SETUP_CPU_JOB["kernel32"])
+    # When Windows refused the shared job, pip alone owns the limit. Its worker
+    # can finish and close the handle while a mouse event is being delivered.
+    with _pip_job_lock:
+        for process in ACTIVE_PIP_PROCESSES:
+            handle = getattr(process, "_cpu_limit_job_handle", None)
+            if handle:
+                return _set_job_cpu_limit(handle, percent)
+    return False
 
 
 def terminate_active_pip() -> None:
@@ -2379,7 +2368,8 @@ def terminate_active_pip() -> None:
             pass
 
 
-def run_pip_install(root: Path, on_event, package_root: Path | None = None) -> PipInstallResult:
+def run_pip_install(root: Path, on_event, package_root: Path | None = None,
+                    cpu_percent: int = SETUP_CPU_LIMIT_PERCENT) -> PipInstallResult:
     package_root = package_root or installer_source_root()
     if discard_packages_from_other_python(root):
         detail = f"Removed packages installed by a different Python; reinstalling for {current_package_python()}"
@@ -2397,24 +2387,25 @@ def run_pip_install(root: Path, on_event, package_root: Path | None = None) -> P
         encoding="utf-8",
         errors="replace",
     )
-    ACTIVE_PIP_PROCESSES.add(process)
-    # pip already shares the setup job's cap when that is active; its own job is the fallback.
-    cpu_limited = apply_windows_cpu_limit(process) if SETUP_CPU_CAP["enabled"] and not setup_cpu_cap_active() else False
-    if cpu_limited:
-        detail = f"pip CPU hard cap: {SETUP_CPU_LIMIT_PERCENT}% of total CPU"
-        on_event(PipProgressEvent("CPU limit", detail, None, detail))
+    with _pip_job_lock:
+        ACTIVE_PIP_PROCESSES.add(process)
+        cpu_limited = not setup_cpu_cap_active() and apply_windows_cpu_limit(process, cpu_percent)
     assert process.stdout is not None
     parser = PipProgressParser()
     recent_output: deque[str] = deque(maxlen=25)
     try:
+        if cpu_limited:
+            detail = f"Package install CPU limit: {cpu_percent}% of total CPU"
+            on_event(PipProgressEvent("CPU limit", detail, None, detail))
         for line in iter_cli_progress_output(process.stdout):
             stripped = line.rstrip()
             recent_output.append(stripped)
             on_event(parser.parse(stripped))
         code = process.wait()
     finally:
-        ACTIVE_PIP_PROCESSES.discard(process)
-        close_windows_cpu_limit(process)
+        with _pip_job_lock:
+            ACTIVE_PIP_PROCESSES.discard(process)
+            close_windows_cpu_limit(process)
     if code == 0:
         write_package_python_marker(root)
     return PipInstallResult(code, command, list(recent_output))
@@ -2659,6 +2650,8 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         title.configure(text="Meeting Scribe   ·   Repair speech model")
 
     progress_frame = tk.Frame(detail_frame, bg="#ffffff")
+    progress_frame.columnconfigure(0, weight=1)
+    progress_frame.rowconfigure(4, weight=1)
 
     detail_title = tk.Label(
         progress_frame,
@@ -2668,7 +2661,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         bg="#ffffff",
         fg="#1f1f1f",
     )
-    detail_title.pack(fill="x", padx=18, pady=(18, 6))
+    detail_title.grid(row=0, column=0, sticky="ew", padx=18, pady=(18, 6))
 
     def readonly_text(parent, height: int, font: tuple[str, int], foreground: str, wrap: str = "word") -> tk.Text:
         widget = tk.Text(
@@ -2689,12 +2682,12 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
 
     command_text = readonly_text(
         progress_frame,
-        height=4,
+        height=3,
         font=("Cascadia Mono", 9),
         foreground="#505050",
         wrap="char",
     )
-    command_text.pack(fill="x", padx=18, pady=(0, 10))
+    command_text.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 10))
 
     detail_bar = ttk.Progressbar(
         progress_frame,
@@ -2702,7 +2695,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         variable=detail_progress_value,
         style=DETAIL_PROGRESS_STYLE,
     )
-    detail_bar.pack(fill="x", padx=18, pady=(0, 12))
+    detail_bar.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 12))
     detail_bar_mode = {"indeterminate": False}
 
     eta_label = tk.Label(
@@ -2714,55 +2707,38 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         bg="#ffffff",
         fg="#666666",
     )
-    eta_label.pack(fill="x", padx=18, pady=(0, 8))
+    eta_label.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 8))
 
     package_text = readonly_text(
         progress_frame,
-        height=7,
+        height=3,
         font=("Segoe UI", 10),
         foreground="#222222",
         wrap="word",
     )
-    package_text.pack(fill="x", expand=False, padx=18, pady=(0, 14))
+    package_text.grid(row=4, column=0, sticky="nsew", padx=18, pady=(0, 6))
 
-    full_cpu_row = tk.Frame(progress_frame, bg="#ffffff")
-    full_cpu_row.pack(fill="x", padx=18, pady=(0, 8))
-    full_cpu_button = tk.Button(full_cpu_row, text="I am not doing work, use 100% of CPU")
+    from setup_speed import SetupSpeedSlider
 
-    def show_full_cpu_button() -> None:
-        if SETUP_CPU_CAP["enabled"] and not full_cpu_button.winfo_ismapped():
-            full_cpu_button.config(state="normal", text="I am not doing work, use 100% of CPU")
-            full_cpu_button.pack(side="left")
+    def change_cpu_limit(percent: int) -> bool:
+        changed = change_setup_cpu_limit(percent)
+        log_install(BOOTSTRAP_STEPS[0], "CPU limit change", {"percent": percent, "applied": changed})
+        return changed
 
-    def hide_full_cpu_button() -> None:
-        full_cpu_button.pack_forget()
+    cpu_slider = SetupSpeedSlider(progress_frame, change_cpu_limit)
 
-    def use_full_cpu() -> None:
-        released = use_full_cpu_for_setup()
-        message = (
-            "Setup CPU cap removed: using 100% of CPU"
-            if released
-            else "Setup CPU cap will not be applied to the rest of setup"
-        )
-        full_cpu_button.config(state="disabled", text="Using 100% of CPU")
-        package_detail.set(message)
-        set_text(package_text, message)
-        log_install(BOOTSTRAP_STEPS[0], "CPU cap removed by user", {"released_running_cap": released})
-
-    full_cpu_button.config(command=use_full_cpu)
+    def show_cpu_slider() -> None:
+        cpu_slider.grid(row=6, column=0, sticky="ew", padx=18, pady=(0, 8))
 
     def start_setup_cpu_cap() -> None:
-        if not SETUP_CPU_CAP["enabled"] or not apply_setup_cpu_cap():
+        if not apply_setup_cpu_cap(cpu_slider.percent):
             return
-        detail = f"Setup CPU hard cap: {SETUP_CPU_LIMIT_PERCENT}% of total CPU"
+        detail = f"Setup CPU limit: {cpu_slider.percent}% of total CPU"
         log_install(BOOTSTRAP_STEPS[0], "CPU limit", {"detail": detail})
-        show_full_cpu_button()
+        show_cpu_slider()
 
     button_row = tk.Frame(progress_frame, bg="#ffffff")
-    button_row.pack(fill="x", padx=18, pady=(0, 6))
-
-    model_button_row = tk.Frame(progress_frame, bg="#ffffff")
-    model_button_row.pack(fill="x", padx=18, pady=(0, 18))
+    button_row.grid(row=7, column=0, sticky="ew", padx=18, pady=(0, 14))
 
     details_button = tk.Button(button_row, text="Show install log", width=16)
     details_button.pack(side="left")
@@ -2772,7 +2748,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
     details_frame = tk.Frame(progress_frame, bg="#ffffff")
     details_text = tk.Text(
         details_frame,
-        height=6,
+        height=4,
         wrap="word",
         font=("Cascadia Mono", 9),
         bg="#ffffff",
@@ -2868,10 +2844,12 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
 
     def toggle_details_log() -> None:
         if details_frame.winfo_ismapped():
-            details_frame.pack_forget()
+            details_frame.grid_remove()
+            progress_frame.rowconfigure(5, weight=0)
             details_button.config(text="Show install log")
         else:
-            details_frame.pack(fill="both", expand=True, padx=18, pady=(0, 12), before=button_row)
+            progress_frame.rowconfigure(5, weight=2)
+            details_frame.grid(row=5, column=0, sticky="nsew", padx=18, pady=(0, 8))
             details_button.config(text="Hide install log")
 
     details_button.config(command=toggle_details_log)
@@ -3103,7 +3081,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         def apply_event() -> None:
             set_command_text(event.phase)
             if event.phase == "CPU limit":
-                show_full_cpu_button()
+                show_cpu_slider()
             replace_last = is_live_download_progress(event)
             append_details_log(
                 event.detail if replace_last else event.raw_line or event.detail or event.phase,
@@ -3176,7 +3154,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
 
     def finish_with_launch_countdown() -> None:
         final_message_active.set(True)
-        hide_full_cpu_button()
+        cpu_slider.grid_remove()
         step_states[BOOTSTRAP_STEPS[-1]] = StepState.RUNNING
         log_install(BOOTSTRAP_STEPS[-1], "Launch countdown started", {"delay_seconds": IMPORTANT_MESSAGE_SECONDS})
         if not launch_now_button.winfo_ismapped():
@@ -3276,9 +3254,11 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                     try:
                         # Corporate HTTPS inspection: trust the Windows certificate store for pip downloads.
                         configure_download_tls(root)
-                        result = run_pip_install(root, update_from_pip, package_root)
+                        result = run_pip_install(root, update_from_pip, package_root, cpu_slider.percent)
                     finally:
                         set_sensitive_install_phase(False)
+                        if not setup_cpu_cap_active():
+                            run_on_ui(cpu_slider.grid_remove)
                     if result.code != 0:
                         log_path = write_setup_error_log(
                             root,
@@ -3378,7 +3358,8 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
             child.config(state="disabled")
         install_frame.pack_forget()
         progress_frame.pack(fill="both", expand=True)
-        details_frame.pack_forget()
+        details_frame.grid_remove()
+        progress_frame.rowconfigure(5, weight=0)
         details_button.config(text="Show install log")
         set_text(command_text, "")
         set_text(package_text, "")
@@ -3393,8 +3374,6 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                 child.config(state="normal")
             else:
                 child.config(state="disabled")
-        for child in model_button_row.winfo_children():
-            child.config(state="disabled")
         start_setup_cpu_cap()
         threading.Thread(target=run_setup_flow, name="setup-flow", daemon=True).start()
 
@@ -3413,7 +3392,6 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         choose_again,
         copy_details_button,
         open_error_log_button,
-        full_cpu_button,
     ):
         style_setup_button(button)
 
