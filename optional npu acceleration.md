@@ -153,6 +153,20 @@ The [integrated app checks](docs/offline_setup.md#verification-notes) covered ve
 - Used the same 240 seconds of locally synthesized English speech for every full run, with two Windows speech voices, 16 kHz mono audio, 15-second windows and 1.5 seconds of overlap. Each run used eight CPU threads, English greedy decoding, independent windows, no VAD and one untimed warm-up. Times include transcription through text output. They exclude downloads, conversion, model load, warm-up and audio capture.
 - The runtime selected `Vulkan0` on AMD Radeon and placed the models there. Windows GPU Engine counters for the benchmark processes independently confirmed computation. Compute utilization averaged 95.7% for 44 Turbo samples and 81.5% for 15 Small English samples during active transcription. These are samples taken about once a second during back-to-back processing.
 
+### Live chunk length on Radeon 740M (22 December 2026)
+
+We replayed the same 51.29 seconds of synthesized English (two voices, 157 words, 16 kHz mono) once per setting through the warmed Vulkan Turbo model with the [live engine's filters and duplicate suppression](app/transcriber_engine.py). First text estimates include the first window plus its decoding time. They exclude model startup, microphone and GUI delays. Edits count word insertions, deletions and substitutions against the script after ignoring case and punctuation. Repeated words count as insertions.
+
+| Chunk | Overlap | New audio per chunk | First text | Slowest full chunk decode | Word edits |
+|---|---|---|---|---|---|
+| 15 s (default) | 1.5 s | 13.5 s | 18.89 s | 4.02 s | 19 |
+| 8 s | 1 s | 7 s | 11.34 s | 3.43 s | 25 |
+| 8 s | 0.25 s | 7.75 s | 10.75 s | 2.87 s | 10 |
+| 5 s | 0.75 s | 4.25 s | 8.25 s | 3.25 s | 30 |
+| 5 s | 0.25 s | 4.75 s | 7.69 s | 8.09 s | 16 |
+
+Eight seconds with 0.25 s overlap had the fewest edits on this clip. One 5 s window took 8.09 s and missed a six-word phrase. Test longer meetings with a call running before changing defaults. The [config loader](app/app_config.py) treats 5 s with 0.5 s overlap as an old preset and restores 15 s with 1.5 s overlap. All five settings above survived a config reload.
+
 ### Compatibility
 
 The installed CTranslate2 4.8.4 wheel reported zero devices via `get_cuda_device_count()`. [CTranslate2 supports Windows ROCm builds](https://opennmt.net/CTranslate2/building_rocm_windows.html) for some AMD GPUs. [AMD's Ryzen Windows support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) does not list the Ryzen 5 PRO 8540U or Radeon 740M. Vulkan uses a different runtime from the October DirectML test below.
