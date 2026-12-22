@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import ctypes
 from contextlib import contextmanager
@@ -28,6 +29,8 @@ if sys.stderr is None:
 
 from app_config import append_error_log, application_root, error_log_root, source_root
 import model_integrity
+import openai_models
+import model_picker
 from model_integrity import (
     MODEL_MANIFEST_FILE,
     MODEL_SOURCE_FILE,
@@ -52,6 +55,8 @@ DEFAULT_MODEL_DIRS = ("faster-whisper",)
 OPTIONAL_MODEL_DIRS: tuple[str, ...] = ()
 MODEL_DIRS = DEFAULT_MODEL_DIRS + OPTIONAL_MODEL_DIRS
 MODEL_GUIDES: dict[str, str] = {
+    "openai-turbo": "OpenAI Whisper Large V3 Turbo, converted locally for faster-whisper on CPU.\n",
+    "openai-small-en": "OpenAI Whisper Small English, converted locally for faster-whisper on CPU.\n",
     "faster-whisper": (
         "Default CPU setup downloads distil-whisper/distil-large-v3.5-ct2 here (about 1.5 GB).\n\n"
         "Required files:\n"
@@ -89,7 +94,6 @@ OPENVINO_MODEL_CONFIG_SIGNATURE = {
 }
 APP_PUBLISHER = "Ameen Khan"
 APP_VERSION = "local"
-INSTALL_DISK_SPACE_ESTIMATE = "~2.9 GB"
 BASE_REQUIREMENTS_FILE = "requirements.txt"
 # OpenVINO model-converter telemetry: never needed here, and left out of the lock files.
 UNWANTED_PACKAGE_PATTERNS = ("openvino_telemetry", "openvino_telemetry-*.dist-info")
@@ -249,6 +253,8 @@ OPENVINO_MODEL_DOWNLOADS = (
 CPU_BACKEND = SpeechBackend(
     key="cpu-only",
     label="CPU faster-whisper",
+    model_downloads=DEFAULT_MODEL_DOWNLOADS,
+    config_overrides={"whisper_model_dir": "models/faster-whisper", "device": "cpu", "compute_type": "int8"},
     note="Uses the distil-large-v3.5 model on the CPU.",
 )
 INTEL_OPENVINO_BACKEND = SpeechBackend(
@@ -285,6 +291,22 @@ INTEL_OPENVINO_BACKEND = SpeechBackend(
 )
 
 
+def openai_backend(name: str, checkpoint: openai_models.Checkpoint, size: str) -> SpeechBackend:
+    target = f"models/{name}"
+    return SpeechBackend(
+        key=name, label=model_picker.OPTIONS[name].name,
+        imports={"ctranslate2": "ctranslate2", "tokenizers": "tokenizers", "numpy": "numpy"},
+        model_downloads=(ModelDownloadSpec(name, checkpoint.model_id, target, size),),
+        config_overrides={"whisper_model_dir": target, "device": "cpu", "compute_type": "int8"},
+        note="Downloads the official OpenAI checkpoint and converts it on this PC.",
+    )
+
+
+TURBO_BACKEND = openai_backend("openai-turbo", openai_models.TURBO, "1.62 GB")
+SMALL_BACKEND = openai_backend("openai-small-en", openai_models.SMALL, "484 MB")
+MODEL_CHOICES = (TURBO_BACKEND, SMALL_BACKEND, CPU_BACKEND, INTEL_OPENVINO_BACKEND)
+
+
 def setup_install_summary(package_root: Path | None = None) -> str:
     package_lines = "\n".join(f"- {package}" for package in setup_package_list(package_root))
     model_lines = "\n".join(f"- {model}" for model in setup_model_list())
@@ -297,7 +319,7 @@ def setup_install_summary(package_root: Path | None = None) -> str:
         "Local Windows App\n"
         f"Publisher: {APP_PUBLISHER}\n"
         f"Version: {APP_VERSION}\n\n"
-        f"Disk space: {INSTALL_DISK_SPACE_ESTIMATE} for packages and models.\n\n"
+        f"Allow about {model_picker.OPTIONS[active_backend().key].setup_space} during setup, including temporary files.\n\n"
         f"{engine_note}"
         "Models to install locally:\n"
         f"{model_lines}\n\n"
@@ -386,42 +408,9 @@ def detect_windows_gpu_names() -> list[str]:
     global _gpu_names_cache
     if _gpu_names_cache is not None:
         return list(_gpu_names_cache)
-    names = enumerate_display_adapters() or _detect_gpu_names_with_commands()
+    names = enumerate_display_adapters()
     _gpu_names_cache = list(names)
     return names
-
-
-def _detect_gpu_names_with_commands() -> list[str]:
-    commands = [
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }",
-        ],
-        ["wmic", "path", "win32_VideoController", "get", "name"],
-    ]
-    for cmd in commands:
-        try:
-            result = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
-            )
-        except Exception:
-            continue
-        if result.returncode != 0:
-            continue
-        names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-        names = [name for name in names if name.lower() not in {"name"}]
-        if names:
-            return names
-    return []
 
 
 def detect_gpu_vendors_from_names(names: Iterable[str]) -> list[GpuVendor]:
@@ -450,21 +439,21 @@ _install_backend: SpeechBackend | None = None
 
 
 def choose_default_backend(vendors: Iterable[GpuVendor] | None = None) -> SpeechBackend:
-    """Main launcher: Intel GPUs (Iris Xe, Arc) use OpenVINO; every other laptop keeps the CPU model.
-
-    On the target i5-1345U laptop the Intel GPU path was about 3x faster than distil-large-v3.5 on the CPU
-    (15-minute meeting in 107 s against 346 s) and more accurate. NVIDIA and AMD laptops use the CPU model.
-    """
+    """Select the hardware engine family. The picker refines CPU choices using RAM and thread count."""
     if os.environ.get(FORCE_CPU_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
         return CPU_BACKEND
-    vendor_list = list(vendors) if vendors is not None else detect_gpu_vendors()
-    if GpuVendor.INTEL in vendor_list:
+    if GpuVendor.INTEL in (detect_gpu_vendors() if vendors is None else vendors):
         return INTEL_OPENVINO_BACKEND
     return CPU_BACKEND
 
 
-def desired_backend() -> SpeechBackend:
-    return choose_default_backend()
+def configured_backend(root: Path) -> SpeechBackend | None:
+    """A user-specified path is kept outside installer management."""
+    folder = _configured_model_dir(root)
+    if folder is None:
+        return CPU_BACKEND
+    repo = model_integrity.managed_model_repo(folder, root)
+    return next((b for b in MODEL_CHOICES if b.model_downloads[0].repo_id == repo), None)
 
 
 def set_install_backend(backend: SpeechBackend | None) -> None:
@@ -489,7 +478,8 @@ def config_uses_backend(root: Path, backend: SpeechBackend) -> bool:
     except (OSError, json.JSONDecodeError):
         return False
     device = str(raw.get("device", "")) if isinstance(raw, dict) else ""
-    return device.lower() == str(backend.config_overrides.get("device", "")).lower()
+    return (device.lower() == str(backend.config_overrides.get("device", "")).lower()
+            and _configured_model_dir(root) == (root / backend.model_downloads[0].target_subdir).resolve())
 
 
 def config_uses_default_cpu_model(root: Path) -> bool:
@@ -517,9 +507,7 @@ def runtime_required_minimum_versions() -> dict[str, str]:
 
 
 def active_model_downloads() -> tuple[ModelDownloadSpec, ...]:
-    if not backend_active():
-        return DEFAULT_MODEL_DOWNLOADS
-    return active_backend().model_downloads or DEFAULT_MODEL_DOWNLOADS
+    return active_backend().model_downloads
 
 
 def active_model_dirs() -> tuple[str, ...]:
@@ -1217,6 +1205,13 @@ def missing_runtime_imports(root: Path, required: Mapping[str, str] = REQUIRED_I
         return list(required.keys())
 
     minimum_versions = runtime_required_minimum_versions()
+    # The reviewed conversion hashes depend on the exact serializer and numeric runtime.
+    exact_versions = {}
+    if active_backend() in (SMALL_BACKEND, TURBO_BACKEND):
+        lock = resource_root() / "requirements.lock.txt"
+        for package, version in re.findall(r"^([\w-]+)==(\S+)", lock.read_text(encoding="utf-8"), re.M):
+            if package in active_backend().imports:
+                exact_versions[package] = version
     probe = f"""
 import importlib.metadata as metadata
 import importlib.util
@@ -1226,7 +1221,15 @@ from packaging.version import InvalidVersion, Version
 
 required = {json.dumps(dict(required))}
 minimum_versions = {json.dumps(minimum_versions)}
+exact_versions = {json.dumps(exact_versions)}
 missing = [label for label, module in required.items() if importlib.util.find_spec(module) is None]
+for label, expected in exact_versions.items():
+    if label in required and label not in missing:
+        try:
+            if metadata.version(label) != expected:
+                missing.append(label)
+        except metadata.PackageNotFoundError:
+            missing.append(label)
 for label, minimum in minimum_versions.items():
     if label not in required or label in missing:
         continue
@@ -1270,14 +1273,23 @@ def apply_backend_config(config_path: Path, backend: SpeechBackend | None = None
     backend = backend or active_backend()
     if not backend.config_overrides:
         return
-    try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception:
-        raw = {}
+    raw = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     if not isinstance(raw, dict):
-        raw = {}
-    raw.update(dict(backend.config_overrides))
-    config_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        raise ValueError("Cannot update model settings. The configuration must be a JSON object.")
+    if backend is not INTEL_OPENVINO_BACKEND and str(raw.get("device", "")).startswith("openvino"):
+        if (raw.get("chunk_seconds"), raw.get("overlap_seconds")) in ((8, 1), (5, 0.5), (10, 1)):
+            raw.update(chunk_seconds=15.0, overlap_seconds=1.5)
+    raw.update(backend.config_overrides)
+    if backend in (SMALL_BACKEND, CPU_BACKEND):
+        raw["language"] = "en"
+    fd, tmp = tempfile.mkstemp(dir=config_path.parent, prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(raw, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp, config_path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def migrate_backend_config(config_path: Path, backend: SpeechBackend | None = None) -> bool:
@@ -1375,7 +1387,7 @@ def ensure_portable_layout(root: Path, template_root: Path | None = None) -> Pat
     if backend_active():
         backend = active_backend()
         if created_config:
-            # Fresh install on an Intel GPU laptop: start on the GPU model straight away.
+            # Use the selected engine when preparing a new layout.
             apply_backend_config(config_path, backend)
         elif config_uses_backend(root, backend):
             migrate_backend_config(config_path, backend)
@@ -1399,7 +1411,7 @@ def _openvino_model_matches_expected(folder: Path) -> bool:
 
 
 def _model_folder_ready_at(folder: Path, name: str) -> bool:
-    if name == "faster-whisper":
+    if name in ("faster-whisper", "openai-turbo", "openai-small-en"):
         return folder.is_dir() and not faster_whisper_missing_files(folder)
     if name == "openvino-whisper":
         return _openvino_model_matches_expected(folder)
@@ -1493,6 +1505,8 @@ def missing_model_setup_message(missing_models: list[str]) -> str:
 
 
 def setup_error_card_message(message: str) -> str:
+    if "403" in message and "model download" in message.lower():
+        return "The model host denied access (HTTP 403). Choose another model or contact IT."
     if "CERTIFICATE_VERIFY_FAILED" in message.upper():
         return (
             "Your corporate network is intercepting HTTPS, so the model download certificate cannot be verified.\n\n"
@@ -1779,7 +1793,8 @@ def clear_stale_model_rollback(spec: ModelDownloadSpec, target: Path) -> None:
         )
 
 
-def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | None = None) -> None:
+def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | None = None,
+                                spec: ModelDownloadSpec | None = None) -> None:
     rollback = model_rollback_path(target)
     if rollback.exists():
         raise RuntimeError(f"Model rollback folder already exists: {rollback}")
@@ -1794,6 +1809,11 @@ def copy_staged_model_to_target(staging: Path, target: Path, model_name: str | N
             (target / "README_MODEL_FILES.txt").write_text(guide_text, encoding="utf-8")
         if model_name and not _model_folder_ready_at(target, model_name):
             raise RuntimeError(f"Copied model failed validation in {target}")
+        if spec is not None:
+            problems = verify_model_digests(target, spec.repo_id)
+            if problems:
+                raise RuntimeError(f"Installed model failed verification: {problems[:5]}")
+            write_model_source(target, spec.repo_id, model_manifest_entry(spec.repo_id)["revision"])
     except BaseException:
         if target.exists():
             shutil.rmtree(target)
@@ -1923,16 +1943,57 @@ def download_snapshot_with_progress(
     return str(result.get("path", ""))
 
 
+def reusable_model(root: Path, spec: ModelDownloadSpec) -> bool:
+    """Validate the selected folder even when config still points to another model."""
+    target = root / spec.target_subdir
+    if not _model_folder_ready(root, spec.name):
+        return False
+    repo, revision = read_model_source_details(target)
+    approved = model_manifest_entry(spec.repo_id)["revision"]
+    if repo != spec.repo_id or revision not in (None, approved) or verify_model_digests(target, spec.repo_id):
+        return False
+    if revision is None:
+        write_model_source(target, spec.repo_id, approved)
+    return True
+
+
+def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_event) -> str:
+    checkpoint = openai_models.CHECKPOINTS[spec.repo_id]
+    entry = model_manifest_entry(spec.repo_id)
+    if entry["revision"] != checkpoint.digest:
+        raise RuntimeError("OpenAI checkpoint does not match the approved revision.")
+    # Download + conversion coexist until validation. Copy to the app may be on another volume.
+    output_bytes = 820_000_000 if checkpoint is openai_models.TURBO else 250_000_000
+    if (shutil.disk_usage(staging).free < checkpoint.size + output_bytes
+            or shutil.disk_usage(root).free < output_bytes):
+        raise RuntimeError(f"Insufficient disk space for {spec.repo_id}. Free space or choose another model.")
+    configure_download_tls(root)
+    last = -1
+
+    def report(count: int) -> None:
+        nonlocal last
+        percent = int(80 * count / checkpoint.size)
+        if percent != last:
+            last = percent
+            detail = f"{count / 1e6:,.0f} of {checkpoint.size / 1e6:,.0f} MB from OpenAI"
+            on_event(PipProgressEvent("Downloading model", detail, last, detail))
+
+    source = staging / (checkpoint.name + ".pt")
+    try:
+        openai_models.download(checkpoint, source, report, find_local_ca_bundle(root))
+        detail = "Checking SHA-256 and converting Whisper on this PC..."
+        on_event(PipProgressEvent("Converting model", detail, 85, detail))
+        recipe = resource_root(installer_source_root()) / (checkpoint.name + ".zlib")
+        openai_models.convert(checkpoint, source, staging, recipe, entry["recipe_sha256"])
+    finally:
+        source.unlink(missing_ok=True)
+    return str(staging)
+
+
 def download_default_models(root: Path, on_event, downloader: Callable[..., str] | None = None) -> list[str]:
     package_path = local_package_dir(root)
     if package_path.exists() and str(package_path) not in sys.path:
         sys.path.insert(0, str(package_path))
-    if downloader is None:
-        with online_huggingface_download_env(root):
-            from huggingface_hub import snapshot_download
-
-        downloader = snapshot_download
-
     downloaded: list[str] = []
     model_downloads = active_model_downloads()
     total = len(model_downloads)
@@ -1941,7 +2002,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
         clear_stale_model_rollback(spec, target)
         target.mkdir(parents=True, exist_ok=True)
         base_progress = int(((index - 1) / total) * 100)
-        if _model_folder_ready(root, spec.name) and not model_needs_upgrade(root, spec):
+        if reusable_model(root, spec):
             on_event(
                 PipProgressEvent(
                     "Model ready",
@@ -1954,27 +2015,34 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
 
         detail = f"{spec.repo_id} -> {target}"
         on_event(PipProgressEvent("Downloading model", detail, base_progress, detail))
-        approved_revision = model_manifest_entry(spec.repo_id)["revision"]
         staging = prepare_model_download_staging_dir(root, spec)
         end_progress = int((index / total) * 100)
-        total_bytes = fetch_model_repo_size(spec.repo_id, root)
-        if total_bytes:
-            size_detail = f"{spec.repo_id} download size: {format_bytes(total_bytes)}"
-            on_event(PipProgressEvent("Model size", size_detail, base_progress, size_detail))
+        direct = spec.repo_id in openai_models.CHECKPOINTS
+        if direct:
+            returned_path = stage_openai_model(root, spec, staging, on_event)
         else:
-            size_detail = f"{spec.repo_id} download size unavailable; showing elapsed time"
-            on_event(PipProgressEvent("Model size unavailable", size_detail, None, size_detail))
+            if downloader is None:
+                with online_huggingface_download_env(root):
+                    from huggingface_hub import snapshot_download
+                downloader = snapshot_download
+            total_bytes = fetch_model_repo_size(spec.repo_id, root)
+            if total_bytes:
+                size_detail = f"{spec.repo_id} download size: {format_bytes(total_bytes)}"
+                on_event(PipProgressEvent("Model size", size_detail, base_progress, size_detail))
+            else:
+                size_detail = f"{spec.repo_id} download size unavailable; showing elapsed time"
+                on_event(PipProgressEvent("Model size unavailable", size_detail, None, size_detail))
 
-        with online_huggingface_download_env(root):
-            returned_path = download_snapshot_with_progress(
-                spec,
-                staging,
-                total_bytes,
-                base_progress,
-                end_progress,
-                on_event,
-                downloader,
-            )
+            with online_huggingface_download_env(root):
+                returned_path = download_snapshot_with_progress(
+                    spec,
+                    staging,
+                    total_bytes,
+                    base_progress,
+                    end_progress,
+                    on_event,
+                    downloader,
+                )
         verify_downloaded_model(root, spec, staging, returned_path)
         check_detail = f"Checking {spec.repo_id} files against approved digests"
         on_event(PipProgressEvent("Verifying model", check_detail, end_progress, check_detail))
@@ -1985,9 +2053,9 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
                 f"Downloaded {spec.repo_id} does not match the approved model files, so it was not installed.\n"
                 + "\n".join(problems[:10])
             )
-        copy_staged_model_to_target(staging, target, spec.name)
-        verify_downloaded_model(root, spec, target, returned_path)
-        write_model_source(target, spec.repo_id, approved_revision)
+        copy_staged_model_to_target(staging, target, spec.name, spec)
+        if direct:
+            shutil.rmtree(staging, ignore_errors=True)
         downloaded.append(spec.name)
         rollback = model_rollback_path(target)
         if not remove_model_rollback(rollback):
@@ -2378,50 +2446,37 @@ def run_bootstrap() -> int:
         splash = None
         splash_status = None
 
-    wanted_backend = desired_backend()
-    fresh_install = not (root / "config.json").exists()
-    if fresh_install or config_uses_backend(root, wanted_backend):
-        set_install_backend(wanted_backend)
-    else:
-        # Existing install still on the CPU model: keep it working, offer the GPU below.
-        set_install_backend(CPU_BACKEND)
+    current = configured_backend(root)
+    custom_model = current is None
+    if custom_model:
+        raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        current = INTEL_OPENVINO_BACKEND if str(raw.get("device", "")).lower().startswith("openvino") else CPU_BACKEND
+    set_install_backend(current)
     ensure_portable_layout(root, package_root)
     update_startup_splash(splash, splash_status, "Checking Python packages...")
     required_imports = runtime_required_imports()
     missing_packages = missing_runtime_imports(root, required_imports)
     update_startup_splash(splash, splash_status, "Checking default AI models...")
-    models_missing = any(value == BootstrapStatus.MISSING for value in model_folder_status(root).values())
-    update_startup_splash(splash, splash_status, "Checking first-time setup status...")
     setup_missing = not (root / SETUP_MARKER).exists()
-    gpu_upgrade = (
-        wanted_backend is not CPU_BACKEND
-        and not backend_active()
-        and config_uses_default_cpu_model(root)
-    )
-    if not gpu_upgrade:
-        update_startup_splash(splash, splash_status, "Checking speech model files...")
-    upgrades = [] if gpu_upgrade else model_upgrades_available(root)
-    # Only a GPU offer may keep the current model, and only when the app would load it: a default model folder
-    # setup cannot vouch for is refused at load (TM-004), so it can only be downloaded again.
-    keep_current_offered = gpu_upgrade and can_keep_current_model(root)
-    if gpu_upgrade:
-        upgrades = list(wanted_backend.model_downloads)
-    upgrade_only = not missing_packages and not models_missing and not setup_missing and bool(upgrades)
-    if not missing_packages and not models_missing and not setup_missing and not upgrades:
+    models_missing = not custom_model and any(value == BootstrapStatus.MISSING for value in model_folder_status(root).values())
+    repairs = not custom_model and bool(model_upgrades_available(root))
+    if not (missing_packages or setup_missing or models_missing or repairs):
         update_startup_splash(splash, splash_status, "Dependencies ready.")
         return launch_gui(root, splash, splash_status)
 
-    if upgrade_only and gpu_upgrade:
-        update_startup_splash(splash, splash_status, "Your Intel GPU can transcribe faster...")
-    elif upgrade_only:
-        update_startup_splash(splash, splash_status, "The speech model must be downloaded again...")
-    elif missing_packages:
-        update_startup_splash(splash, splash_status, "Dependencies missing. Opening first-time setup...")
-    elif models_missing:
-        update_startup_splash(splash, splash_status, "Default AI models missing. Opening setup...")
-    else:
-        update_startup_splash(splash, splash_status, "First-time setup required. Opening installer...")
-    time.sleep(0.8)
+    pc = model_picker.detect_hardware(
+        detect_windows_gpu_names(), os.environ.get(FORCE_CPU_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    installed = None
+    if not custom_model:
+        for candidate in (current, *(b for b in MODEL_CHOICES if b is not current)):
+            if candidate is INTEL_OPENVINO_BACKEND and not pc.intel_gpu:
+                continue
+            if reusable_model(root, candidate.model_downloads[0]):
+                installed = candidate.key
+                break
+        recommended, _ = model_picker.recommendation(pc, installed)
+        set_install_backend(next(b for b in MODEL_CHOICES if b.key == recommended))
     close_startup_splash(splash)
 
     install_log_file = reset_install_log(root, setup_install_summary(package_root))
@@ -2432,9 +2487,8 @@ def run_bootstrap() -> int:
 
     window = tk.Tk()
     window.title("Meeting Scribe Setup")
-    window.geometry("860x680")
-    window.minsize(820, 650)
-    window.resizable(False, False)
+    window.geometry(f"{min(930, window.winfo_screenwidth()-40)}x{min(700, window.winfo_screenheight()-85)}")
+    window.minsize(740, 565)
     window.configure(bg="#f7f7f7")
 
     style = ttk.Style(window)
@@ -2452,8 +2506,6 @@ def run_bootstrap() -> int:
     package_detail = tk.StringVar(value=setup_install_summary(package_root))
     command_detail = tk.StringVar(value="")
     eta_detail = tk.StringVar(value="")
-    install_path_detail = tk.StringVar(value=f"Install path: {root}")
-    model_size_summary = tk.StringVar(value=setup_model_size_hint())
     final_message_active = tk.BooleanVar(value=False)
     ui_thread = threading.current_thread()
     step_diagnostics = {step: StepDiagnostic(step) for step in BOOTSTRAP_STEPS}
@@ -2524,166 +2576,42 @@ def run_bootstrap() -> int:
         task_labels[step] = row
         tooltip_refs.append(ToolTip(row, lambda name=step: build_step_tooltip(step_diagnostics[name])))
 
-    install_frame = tk.Frame(detail_frame, bg="#ffffff")
+    task_frame.pack_forget()
+    overall_bar.pack_forget()
+    install_frame = tk.Frame(detail_frame, bg="white")
     install_frame.pack(fill="both", expand=True)
-
-    install_button_row = tk.Frame(install_frame, bg="#ffffff")
-    install_button_row.pack(side="bottom", fill="x", padx=20, pady=(8, 16))
-
-    install_content = tk.Frame(install_frame, bg="#ffffff")
+    install_button_row = tk.Frame(install_frame, bg="white")
+    install_button_row.pack(side="bottom", fill="x", padx=16, pady=(4, 12))
+    selection_detail = tk.StringVar()
+    selection_label = tk.Label(install_frame, textvariable=selection_detail, font=("Segoe UI", 9),
+                               bg="#f1f5fa", fg="#233854", justify="left", anchor="w", padx=12, pady=7)
+    selection_label.pack(side="bottom", fill="x", padx=16, pady=5)
+    selection_label.bind("<Configure>", lambda e: selection_label.configure(wraplength=max(250, e.width - 30)))
+    install_content = tk.Frame(install_frame, bg="white")
     install_content.pack(side="top", fill="both", expand=True)
 
-    install_title = tk.Label(
-        install_content,
-        text=("Use your Intel GPU?" if gpu_upgrade else "Repair speech model?") if upgrade_only else "Install Meeting Scribe?",
-        font=("Segoe UI", 16, "bold"),
-        anchor="w",
-        bg="#ffffff",
-        fg="#1f1f1f",
-    )
-    install_title.pack(fill="x", padx=20, pady=(14, 4))
+    def selection_changed(backend):
+        set_install_backend(backend)
+        spec = backend.model_downloads[0]
+        packages = ", ".join(setup_package_list(package_root))
+        if custom_model:
+            description = "Keep custom model"
+        else:
+            download = "Already installed" if installed == backend.key else f"{spec.approx_size} download"
+            info = model_picker.OPTIONS[backend.key]
+            description = f"{download}   ·   {info.model_size} on disk   ·   {spec.target_subdir}"
+            if installed != backend.key:
+                description += f"\nAllow about {info.setup_space} for setup including temporary files."
+                if spec.repo_id in openai_models.CHECKPOINTS:
+                    description += " This model requires no connection to Hugging Face."
+        selection_detail.set(f"{description}\nPackages: {packages}\nInstall path: {root}")
 
-    app_type = tk.Label(
-        install_content,
-        text="Local Windows App",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#0969da",
-    )
-    app_type.pack(fill="x", padx=20)
-
-    publisher = tk.Label(
-        install_content,
-        text=f"Publisher: {APP_PUBLISHER}",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#333333",
-    )
-    publisher.pack(fill="x", padx=20)
-
-    version = tk.Label(
-        install_content,
-        text=f"Version: {APP_VERSION}",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#333333",
-    )
-    version.pack(fill="x", padx=20, pady=(0, 10))
-
-    install_path_label = tk.Label(
-        install_content,
-        textvariable=install_path_detail,
-        font=("Segoe UI", 9),
-        anchor="w",
-        bg="#ffffff",
-        fg="#333333",
-        wraplength=500,
-        justify="left",
-    )
-    install_path_label.pack(fill="x", padx=20, pady=(0, 8))
-
-    install_size_label = tk.Label(
-        install_content,
-        text=f"Disk space: this install uses {INSTALL_DISK_SPACE_ESTIMATE} for packages and models.",
-        font=("Segoe UI", 9),
-        anchor="w",
-        bg="#ffffff",
-        fg="#333333",
-    )
-    install_size_label.pack(fill="x", padx=20, pady=(0, 8))
-
-    models_title = tk.Label(
-        install_content,
-        text="Models to install locally:",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#222222",
-    )
-    models_title.pack(fill="x", padx=20, pady=(0, 4))
-
-    model_size_label = tk.Label(
-        install_content,
-        textvariable=model_size_summary,
-        font=("Segoe UI", 9),
-        anchor="w",
-        bg="#ffffff",
-        fg="#666666",
-    )
-    model_size_label.pack(fill="x", padx=20, pady=(0, 4))
-
-    for item in setup_model_list():
-        tk.Label(
-            install_content,
-            text=f"- {item}",
-            font=("Segoe UI", 10),
-            anchor="w",
-            bg="#ffffff",
-            fg="#666666",
-        ).pack(fill="x", padx=28)
-
-    packages_title = tk.Label(
-        install_content,
-        text="Python packages to install locally:",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#222222",
-    )
-    packages_title.pack(fill="x", padx=20, pady=(10, 4))
-
-    packages_box = tk.Frame(install_content, bg="#ffffff")
-    packages_box.pack(fill="x", padx=20)
-    package_list = tk.Text(
-        packages_box,
-        height=3,
-        wrap="none",
-        font=("Cascadia Mono", 9),
-        bg="#ffffff",
-        fg="#555555",
-        relief="solid",
-        borderwidth=1,
-        highlightthickness=0,
-        padx=6,
-        pady=4,
-    )
-    package_scroll = ttk.Scrollbar(packages_box, orient="vertical", command=package_list.yview)
-    package_list.configure(yscrollcommand=package_scroll.set)
-    package_scroll.pack(side="right", fill="y")
-    package_list.pack(side="left", fill="both", expand=True)
-    package_list.insert("1.0", "\n".join(f"- {package}" for package in setup_package_list(package_root)))
-    package_list.configure(state="disabled", cursor="arrow", takefocus=False)
-
-    if upgrade_only and gpu_upgrade:
-        install_note_text = (
-            f"Your Intel GPU can transcribe about 3x faster and more accurately ({wanted_backend.model_downloads[0].approx_size} "
-            "model plus OpenVINO). Install downloads it once."
-        )
-        if keep_current_offered:
-            install_note_text += " Use current model keeps the CPU model."
-    elif upgrade_only:
-        upgrade_sizes = ", ".join(spec.approx_size for spec in upgrades if spec.approx_size)
-        install_note_text = (
-            "Setup cannot confirm that the speech model in the app's models folder is the approved one. It came "
-            "from an older version, or its files changed since setup, so the app will not load it. "
-            f"Install downloads the approved model once ({upgrade_sizes})."
-        )
-    else:
-        install_note_text = "Internet is used only for these setup downloads. The app itself always runs offline."
-    install_note = tk.Label(
-        install_content,
-        text=install_note_text,
-        wraplength=480,
-        justify="left",
-        font=("Segoe UI", 10),
-        anchor="w",
-        bg="#ffffff",
-        fg="#333333",
-    )
-    install_note.pack(fill="x", padx=20, pady=(8, 8))
+    if custom_model:
+        selection_changed(active_backend())
+    model_picker.build_picker(install_content, pc, MODEL_CHOICES, installed, selection_changed, custom_model)
+    summary.configure(text="Downloads start when you click Install. Transcription runs offline.  •  Publisher: " + APP_PUBLISHER)
+    if repairs:
+        title.configure(text="Meeting Scribe   ·   Repair speech model")
 
     progress_frame = tk.Frame(detail_frame, bg="#ffffff")
 
@@ -2859,6 +2787,7 @@ def run_bootstrap() -> int:
     copy_details_button.pack(side="left", padx=(8, 0))
     open_error_log_button = tk.Button(error_button_row, text="Open error_log.txt", width=16)
     open_error_log_button.pack(side="right")
+    choose_again = tk.Button(error_frame, text="Choose another model")
     error_state: dict[str, Any] = {"step": "", "details": "", "log_path": ""}
 
     def set_text(widget: tk.Text, value: str) -> None:
@@ -2979,6 +2908,10 @@ def run_bootstrap() -> int:
             error_message.config(text=short_error_cause(message))
             set_text(error_detail_text, detail_text)
             error_frame.pack(fill="both", expand=True)
+            if not custom_model and step in BOOTSTRAP_STEPS[3:6]:
+                choose_again.pack(before=error_detail_text, anchor="w", padx=18, pady=(0, 10))
+            else:
+                choose_again.pack_forget()
             retry_button.config(state="normal")
             copy_details_button.config(state="normal")
             open_error_log_button.config(state="normal" if log_path else "disabled")
@@ -3019,6 +2952,20 @@ def run_bootstrap() -> int:
         terminate_active_pip()
         window.destroy()
 
+    def return_to_picker():
+        error_frame.pack_forget()
+        task_frame.pack_forget()
+        overall_bar.pack_forget()
+        install_frame.pack(fill="both", expand=True)
+        for button in install_button_row.winfo_children():
+            button.config(state="normal")
+        for step in BOOTSTRAP_STEPS:
+            step_states[step] = StepState.PENDING
+            step_progress_values[step] = 0
+        overall_progress_value.set(0)
+        selection_changed(active_backend())
+
+    choose_again.config(command=return_to_picker)
     retry_button.config(command=retry_failed_step)
     copy_details_button.config(command=copy_error_details)
     open_error_log_button.config(command=open_error_log_file)
@@ -3314,11 +3261,12 @@ def run_bootstrap() -> int:
                     set_step(BOOTSTRAP_STEPS[3], StepState.DONE, "No install needed", 100)
 
             if start_index <= 4:
-                important_message(BOOTSTRAP_STEPS[4], "Downloading default local AI models...")
-                set_step(BOOTSTRAP_STEPS[4], StepState.RUNNING, "Downloading default models", 0)
+                message = "Keeping your custom model" if custom_model else "Preparing the selected speech model"
+                important_message(BOOTSTRAP_STEPS[4], message)
+                set_step(BOOTSTRAP_STEPS[4], StepState.RUNNING, message, 0)
                 try:
                     set_sensitive_install_phase(True)
-                    downloaded = download_default_models(root, update_from_model_download)
+                    downloaded = [] if custom_model else download_default_models(root, update_from_model_download)
                 except Exception as exc:
                     log_path = write_setup_error_log(
                         root,
@@ -3332,18 +3280,18 @@ def run_bootstrap() -> int:
                         BOOTSTRAP_STEPS[4],
                         StepState.ERROR,
                         f"{message}\nError details saved to {log_path}",
-                        100,
+                        step_progress_values[BOOTSTRAP_STEPS[4]],
                     )
                     show_error_card(BOOTSTRAP_STEPS[4], message, log_path, str(exc))
                     return
                 finally:
                     set_sensitive_install_phase(False)
-                model_detail = "Downloaded: " + ", ".join(downloaded) if downloaded else "Default models already present"
+                model_detail = "Downloaded: " + ", ".join(downloaded) if downloaded else "Existing model kept"
                 set_step(BOOTSTRAP_STEPS[4], StepState.DONE, model_detail, 100)
 
             if start_index <= 5:
                 important_message(BOOTSTRAP_STEPS[5], "Checking local AI model folders...")
-                models = model_folder_status(root)
+                models = {} if custom_model else model_folder_status(root)
                 missing_models = [name for name, value in models.items() if value == BootstrapStatus.MISSING]
                 if missing_models:
                     message = missing_model_setup_message(missing_models)
@@ -3366,9 +3314,9 @@ def run_bootstrap() -> int:
 
             if start_index <= 6:
                 important_message(BOOTSTRAP_STEPS[6], "Saving setup state and preparing launch...")
-                if gpu_upgrade and backend_active():
+                if not custom_model and not config_uses_backend(root, active_backend()):
                     apply_backend_config(root / "config.json", active_backend())
-                    log_install(BOOTSTRAP_STEPS[6], "Switched to the Intel GPU speech engine")
+                    log_install(BOOTSTRAP_STEPS[6], f"Selected {active_backend().label}")
                 set_step(BOOTSTRAP_STEPS[6], StepState.DONE, "Setup complete", 100)
             window.after(0, finish_with_launch_countdown)
         except Exception as exc:
@@ -3378,8 +3326,9 @@ def run_bootstrap() -> int:
             show_error_card(current_step, message, log_path, str(exc))
 
     def start_flow() -> None:
-        if gpu_upgrade:
-            set_install_backend(wanted_backend)
+        log_install("Setup", "Installing selected model", {"selection": active_backend().key if not custom_model else "custom"})
+        overall_bar.pack(before=body, fill="x", padx=24, pady=(0, 20))
+        task_frame.pack(before=detail_frame, side="left", fill="both", expand=False, padx=(0, 24))
         for child in install_button_row.winfo_children():
             child.config(state="disabled")
         install_frame.pack_forget()
@@ -3404,19 +3353,11 @@ def run_bootstrap() -> int:
         start_setup_cpu_cap()
         threading.Thread(target=run_setup_flow, name="setup-flow", daemon=True).start()
 
-    def use_current_model() -> None:
-        setup_closed["value"] = True
-        window.destroy()
-        raise SystemExit(launch_gui(root))
-
     cancel_button = tk.Button(install_button_row, text="Cancel", width=14, command=on_close_setup)
     cancel_button.pack(side="right", padx=(0, 20))
     install_button = tk.Button(install_button_row, text="Install", width=14, command=start_flow)
     install_button.pack(side="right", padx=(0, 8))
     install_button_ref["value"] = install_button
-    if upgrade_only and keep_current_offered:
-        keep_button = tk.Button(install_button_row, text="Use current model", width=18, command=use_current_model)
-        keep_button.pack(side="right", padx=(0, 8))
     for button in (
         install_button,
         cancel_button,
@@ -3424,6 +3365,7 @@ def run_bootstrap() -> int:
         details_button,
         launch_now_button,
         retry_button,
+        choose_again,
         copy_details_button,
         open_error_log_button,
         full_cpu_button,

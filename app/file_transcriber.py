@@ -204,22 +204,25 @@ class DecodedAudio:
                 pass
         close_job(self._job)
         self._job = None
-        for stream in (self.process.stdout, self.process.stderr):
+        # A rejected decoder can fail during construction, before __exit__ runs
+        # and before the start pipe has been closed.
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
             try:
                 if stream is not None:
                     stream.close()
             except OSError:
                 pass
 
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
     def __enter__(self) -> "DecodedAudio":
         return self
 
     def __exit__(self, *exc_info) -> None:
         self.close()
-        try:
-            self.process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 class FileTranscriptionWorker:

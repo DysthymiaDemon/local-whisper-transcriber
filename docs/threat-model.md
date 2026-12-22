@@ -1,5 +1,11 @@
 # Meeting Scribe threat model
 
+## 22 December 2026 model selection update
+
+The installer can fetch two additional checkpoints from OpenAI's HTTPS endpoint. [The download and conversion code](../app/openai_models.py) restricts the URL and length, rejects redirects and checks SHA-256 before reading numeric data. Setup maps reviewed tensor slices instead of unpickling a checkpoint. The [release tool](../packaging/lock_openai_models.py) uses PyTorch metadata only during development. The packaged tokenizer and tensor layout have separate hashes. Each new managed folder has a fixed identity and five approved output hashes in the [manifest](../resources/model_manifest.json). Setup checks both staged and installed files, and the engine verifies files again on fresh load. The launcher's origin and local file permissions remain trust dependencies. See [release checks and limits](offline_setup.md#verification-notes).
+
+## Original review
+
 Reviewed on 2026-10-23 against branch `main`, commit `450335f2aed10c7fb62bdb898928adab096874d6`, with the managed-model checks from that commit. Method: local static source review and non-executing validation of the standalone launcher's embedded payload. This is a threat model, not a vulnerability scan or a claim that the attack scenarios have been reproduced. Line references point at `450335f`. The next section records what changed afterwards. This review replaces the earlier one of `7e7d933`, whose TM-008 and TM-009 are mapped below.
 
 ## Remediation status

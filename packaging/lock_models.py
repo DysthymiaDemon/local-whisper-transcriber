@@ -62,7 +62,8 @@ def lock_repo(spec, download_dir: Path) -> dict[str, object]:
 
 def main() -> int:
     specs = bootstrap_launcher.DEFAULT_MODEL_DOWNLOADS + bootstrap_launcher.OPENVINO_MODEL_DOWNLOADS
-    manifest: dict[str, object] = {}
+    # OpenAI's independent conversion tool owns the other entries.
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     with bootstrap_launcher.online_huggingface_download_env(PROJECT_ROOT):
         for spec in specs:
             with tempfile.TemporaryDirectory(prefix="ml") as tmp:

@@ -3,3 +3,4 @@
 
 # The launcher is published with a SHA-256 checksum, so its bytes (LF line endings) must not change on checkout.
 *.pyw -text
+*.zlib binary

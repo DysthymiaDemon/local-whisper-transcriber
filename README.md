@@ -15,9 +15,9 @@ You need Python 3.13 (64-bit). On a managed laptop, install it from the company 
 
 1. Copy `Open Offline Meeting Transcriber.pyw` to a folder of your choice. If you received the file from someone else rather than from this repository, check it first (see [Checking the launcher](#checking-the-launcher)).
 2. Double-click it. It creates an `OfflineMeetingTranscriber` folder next to itself.
-3. The setup window lists what it will install. Click **Install**.
-4. Setup installs the Python packages and downloads the speech model: 828 MB on Intel GPU laptops, 1.5 GB otherwise. This is the only step that uses the internet. Setup uses at most 25% of the CPU so you can keep working. If the laptop is idle, click **I am not doing work, use 100% of CPU** to finish sooner. The app itself runs without this limit.
-5. When setup finishes, Meeting Scribe opens. Later launches open it straight away.
+3. Review **Choose a speech model**. Setup checks this PC locally and preselects a **Recommended** model. You can select another compatible option. If Hugging Face is blocked, select **Whisper Large V3 Turbo** or **Whisper Small English** from **OpenAI**.
+4. Click **Install**. Setup uses the internet for Python packages and the selected model. OpenAI downloads are converted locally. Setup uses at most 25% of the CPU by default. Click **I am not doing work, use 100% of CPU** for faster setup.
+5. Wait for Meeting Scribe to open. Future launches reuse the verified model offline. If a host denies access, click **Choose another model**, select an allowed source and click **Install** again. **Retry this step** repeats the same download.
 
 ## Using the app
 
@@ -52,12 +52,21 @@ The **Advanced** section in the recording window holds the model folder and the 
 
 ## Speech engine
 
-Meeting Scribe picks the speech engine for the laptop when setup runs.
+Setup shows the processor, logical thread count, installed RAM and detected graphics adapters. Hardware checks use Windows APIs and the registry. The recommendation uses these guidelines, in order.
 
-| Laptop | Engine | Model | Download |
-|---|---|---|---|
-| Intel GPU (Iris Xe, Arc) | OpenVINO on the GPU | [`OpenVINO/whisper-large-v3-turbo-int8-ov`](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov) | 828 MB model plus OpenVINO packages |
-| Anything else | faster-whisper on the CPU | [`distil-whisper/distil-large-v3.5-ct2`](https://huggingface.co/distil-whisper/distil-large-v3.5) | 1.5 GB model |
+| Model | Suggested when | Engine | Model download | Installed model |
+|---|---|---|---|---|
+| Existing verified model | Already available and compatible | As installed | None | Unchanged |
+| OpenVINO Turbo INT8 | Intel Iris Xe or Arc detected | Intel GPU | Hugging Face, 828 MB | 828 MB |
+| Whisper Large V3 Turbo | Known CPU, at least 8 logical threads and 16 GB RAM | CPU | OpenAI, 1.62 GB | 817 MB |
+| Whisper Small English | Lower or unknown CPU specifications | CPU | OpenAI, 484 MB | 247 MB |
+| Distil Large V3.5 | Manual choice for English | CPU | Hugging Face, 1.52 GB | 1.52 GB |
+
+OpenAI direct downloads come from [OpenAI's Whisper model list](https://github.com/openai/whisper/blob/v20250625/whisper/__init__.py). Both CPU downloads run through the existing faster-whisper engine with INT8 inference. The Python packages include Hugging Face client libraries because faster-whisper depends on them. Choosing either OpenAI model makes no model requests to Hugging Face.
+
+The new options default to English. Turbo also supports multilingual transcription with `"language": null`. Small English and Distil are English only. Keep about 3.6 GB free for a new Turbo setup or 2 GB for Small English, including temporary files. Choose only a source permitted on your network.
+
+On 22 December 2026, the Ryzen 5 PRO 8540U test PC with 32 GB RAM transcribed four minutes of synthetic English speech in 124 seconds with Turbo and 36 seconds with Small English. The slowest Turbo chunk took 10.2 seconds against a 13.5-second live interval. These measurements cover CPU inference with an already loaded model. Actual meeting conditions can vary. See the [verification notes](docs/offline_setup.md#verification-notes).
 
 Results on the target i5-1345U laptop with the 15-minute Security Data Platform recording:
 
@@ -91,25 +100,15 @@ Setup checks that the model folder is complete. The app never loads a partial fo
 
 ### Upgrading an existing install
 
-When you launch the new version on an existing install, setup can show one of two prompts:
+Working installations keep their selected model and open offline. An existing install with an incomplete download opens the picker. Setup offers repair if it cannot verify a managed model. Changes to a model detected at load time require reopening the launcher.
 
-- **Use your Intel GPU?** appears on Intel laptops still on the CPU engine.
-- **Repair speech model?** appears when setup cannot confirm that a model in the app's `models` folder is the approved one. That covers the older `Systran/faster-whisper-small.en`, a model from before setup recorded what it downloaded, and a model whose `MODEL_SOURCE.json` or files changed after setup. The app refuses to load such a model. Changed files are found when the model starts; close and reopen the app to get this prompt.
-
-Choices:
-
-- **Install** downloads the new engine or the approved model once, then switches. If a model download fails, the old model is restored.
-- **Use current model** appears only on the Intel GPU prompt, and only when the current CPU model passes the check. It opens the app with what you have, fully offline. Setup asks again on the next launch.
-
-The repair prompt has no **Use current model** choice, because the app would refuse that model. Until you install, the app does not start.
-
-If you set your own model folder in `config.json`, it is never replaced.
+The picker keeps each model in a separate folder. Setup verifies a replacement before saving the new selection. It preserves capture preferences, transcript location and any custom model folder. To reopen setup manually, close the app, rename `OfflineMeetingTranscriber\.setup_complete` to `.setup_complete.backup` and reopen the launcher. Select a model and click **Install**. You can restore the original marker if you cancel.
 
 ## Network policy
 
 | Phase | Network use |
 |---|---|
-| Setup, after you click **Install** | `pip` downloads the exact wheels listed in `resources\requirements.lock.txt`, plus `resources\requirements-openvino.lock.txt` on Intel GPU laptops. Hugging Face downloads the speech model at a pinned commit, with no login token. |
+| Setup, after you click **Install** | `pip` downloads the exact wheels listed in `resources\requirements.lock.txt`, plus `resources\requirements-openvino.lock.txt` on Intel GPU laptops. OpenAI models download via HTTPS from `openaipublic.azureedge.net`. Distil and OpenVINO use pinned Hugging Face commits without a login token. Only the chosen model is requested. |
 | Setup window open, before **Install** | None. |
 | Running the app | None from the app. Python network calls are blocked. Native libraries and network-share paths are outside that block (see the limits below). |
 
@@ -131,7 +130,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 ### What setup and the app check
 
 - **Packages:** every package, including dependencies, is pinned to one version and one SHA-256 hash in the `.lock.txt` files. pip installs with `--require-hashes --only-binary=:all: --no-deps`, so it refuses a changed file, anything built from source, and any package not in the lock. OpenVINO's telemetry package (`openvino-telemetry`) is deliberately left out. Only OpenVINO's model converter uses it, and this app never runs the converter. Setup also deletes it from older installs.
-- **Models:** `resources\model_manifest.json` pins each model to a Hugging Face commit and lists the SHA-256 of every file. Setup downloads that commit and refuses a download whose files do not match. Every time the model starts, the app checks the setup model folders, `models\faster-whisper` and `models\openvino-whisper` in the app folder. The folder's location decides which model it must hold, not the `MODEL_SOURCE.json` inside it. The app refuses to load the model when that marker is missing, unreadable or names another model or revision, or when any listed file is missing or changed.
+- **Models** use `resources\model_manifest.json`. For OpenAI, setup checks the checkpoint length and SHA-256, verifies the packaged conversion data, then reads only the specified numeric tensor slices. It never deserializes the checkpoint pickle. The tokenizer and conversion data ship with the launcher, including [OpenAI's license](resources/OpenAI-Whisper-LICENSE.txt). Setup checks the converted files against independently recorded hashes before activating them. For Hugging Face, it checks files from the pinned revision. All four managed folders are checked on every fresh load, including their `MODEL_SOURCE.json` marker. The folder determines the approved model.
 - **Not covered by the model check:** the compiled GPU cache (`.ov_cache`), a model folder you set yourself under **Advanced** (it loads unchecked, and the log says so), and installed packages after setup. These rely on Windows folder permissions on the app folder.
 - **Transcript text** goes only to the window, the transcript file and, when you click Copy, the clipboard. It is not printed to a console or written to `error_log.txt`.
 
@@ -139,7 +138,7 @@ The Python block cannot stop code in native libraries. If IT wants an operating-
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `ad5154ab337c2df6d986691b6252d0896655da2a4bc4fdd51d1694c596f90bdd`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `beb581527f67018fbf94cd76444ccacd82ce830a1645a02ed5156f82760f9c8f`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -164,7 +163,10 @@ Setup trusts the Windows certificate store through `truststore`. If downloads st
     app\                     (extracted app source)
     resources\
     config.json
+    models\openai-turbo\
+    models\openai-small-en\
     models\faster-whisper\
+    models\openvino-whisper\
     transcripts\
 ```
 
@@ -178,13 +180,12 @@ A PyInstaller build bundles Python and the packages into one folder. See [docs/P
 
 ## Development
 
-Run from source:
+Run from CMD with Python 3.13 and the private dependencies installed.
 
-```powershell
+```bat
 py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r .\resources\requirements.txt
-python .\app\meeting_transcriber_gui.py
+.venv\Scripts\python.exe -m pip install --require-hashes --only-binary=:all: --no-deps -r resources\requirements.lock.txt
+.venv\Scripts\python.exe app\meeting_transcriber_gui.py
 ```
 
 Source runtime data defaults to `C:\Users\<you>\Apps\OfflineMeetingTranscriber`. To use another folder, set `LOCAL_WHISPER_APP_ROOT`.
@@ -199,24 +200,26 @@ Source layout:
 
 The `.pyw` launcher embeds `app/` and `resources/`. After changing anything there, regenerate it and commit it. This also updates the checksum in this README:
 
-```powershell
+```bat
 py -3.13 packaging\build_standalone_pyw.py
 ```
 
 After changing `resources\requirements.txt` or `resources\requirements-openvino.txt`, regenerate the hash locks on a Windows machine with Python 3.13, review the diff, then rebuild the launcher:
 
-```powershell
+```bat
 py -3.13 packaging\lock_requirements.py
 ```
 
-To move to a newer model revision, regenerate the model manifest (this needs the network), review the diff, then rebuild the launcher:
+To move to a newer Hugging Face model revision, regenerate the model manifest (this needs the network), review the diff, then rebuild the launcher:
 
-```powershell
+```bat
 py -3.13 packaging\lock_models.py
 ```
 
-Run the tests:
+For the OpenAI models follow [rebuilding the conversion resources](docs/offline_setup.md#rebuilding-the-conversion-resources).
 
-```powershell
-py -3.13 -B -m unittest discover -s tests -v
+Run the complete suite using the environment with the locked dependencies. The base Python alone can lack NumPy or Qt.
+
+```bat
+.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```

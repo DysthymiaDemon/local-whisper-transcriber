@@ -89,12 +89,13 @@ class FileTranscriptionTests(unittest.TestCase):
         marker = self.root / "opened.txt"
         code = ("import sys; data = sys.stdin.buffer.read(1)\n"
                 f"open({str(marker)!r}, 'w').write(repr(data))")
-        with self.fake_decoder(code), patch.object(file_transcriber, "contain_process", return_value=None), \
+        with self.fake_decoder(code), patch.object(file_transcriber, "contain_process", return_value=None) as contain, \
                 patch.object(file_transcriber.sys, "platform", "win32"):
             with self.assertRaisesRegex(RuntimeError, "safety limits"):
                 DecodedAudio(self.source, threading.Event())
-        import time
-        time.sleep(0.5)
+        process = contain.call_args.args[0]
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdin.closed)
         # The child never received the start byte: either it was killed first or it read end-of-file.
         self.assertNotEqual(marker.read_text() if marker.exists() else "", "b'g'")
 

@@ -597,7 +597,7 @@ class BootstrapLauncherTests(unittest.TestCase):
             packages = setup_package_list(root)
 
         self.assertIn(f"Publisher: {APP_PUBLISHER}", summary)
-        self.assertIn("Disk space: ~2.9 GB for packages and models.", summary)
+        self.assertIn("Allow about 4.3 GB during setup, including temporary files.", summary)
         self.assertIn("distil-whisper/distil-large-v3.5-ct2 -> models\\faster-whisper", summary)
         self.assertNotIn("speechbrain", summary)
         self.assertEqual(packages, ["alpha==1.0", "beta>=2.0"])
@@ -639,10 +639,12 @@ class BootstrapLauncherTests(unittest.TestCase):
         self.assertIn('detail_title.config(text=f"{spinner_frames[spinner_index % len(spinner_frames)]} {current_step}")', source)
 
     def test_setup_confirmation_mentions_disk_space(self):
-        source = (Path(__file__).resolve().parents[1] / "app" / "bootstrap_launcher.py").read_text(encoding="utf-8")
-
-        self.assertIn('INSTALL_DISK_SPACE_ESTIMATE = "~2.9 GB"', source)
-        self.assertIn("this install uses {INSTALL_DISK_SPACE_ESTIMATE} for packages and models", source)
+        self.addCleanup(bootstrap_launcher_module.set_install_backend, None)
+        for backend in bootstrap_launcher_module.MODEL_CHOICES:
+            bootstrap_launcher_module.set_install_backend(backend)
+            info = bootstrap_launcher_module.model_picker.OPTIONS[backend.key]
+            self.assertIn(info.setup_space, setup_install_summary())
+            self.assertIn(backend.model_downloads[0].approx_size, bootstrap_launcher_module.setup_model_size_hint())
 
     def test_detect_gpu_vendors_from_video_controller_names(self):
         vendors = detect_gpu_vendors_from_names(
@@ -2572,8 +2574,8 @@ class BootstrapLauncherTests(unittest.TestCase):
     def test_confirm_screen_uses_fixed_footer_not_overlapping_content(self):
         source = (Path(__file__).resolve().parents[1] / "app" / "bootstrap_launcher.py").read_text(encoding="utf-8")
 
-        self.assertIn('window.geometry("860x680")', source)
-        self.assertIn("window.minsize(820, 650)", source)
+        self.assertIn("window.winfo_screenheight()", source)
+        self.assertIn("window.winfo_screenwidth()", source)
         self.assertIn('install_button_row.pack(side="bottom"', source)
         self.assertNotIn("install_button_row.place(", source)
         self.assertNotIn("install_canvas = tk.Canvas", source)

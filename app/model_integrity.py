@@ -1,10 +1,10 @@
 """Approved speech-model revisions and file digests, shared by setup and the speech engine.
 
-resources/model_manifest.json (written by packaging/lock_models.py) pins each setup model to a Hugging Face
-commit and records the SHA-256 of every file. Setup checks downloads against it, and the engine checks a
+resources/model_manifest.json pins each model to a Hugging Face commit or OpenAI checkpoint digest
+and records the SHA-256 of every installed file. Setup checks downloads against it, and the engine checks a
 setup-managed model folder again every time it loads the model, so files changed after setup are refused.
-A folder is setup-managed because of where it is (models/faster-whisper or models/openvino-whisper under the
-app root), never because of the MODEL_SOURCE.json marker inside it.
+The path under the app root determines which model is trusted. A marker
+cannot authorize a different model in a managed folder.
 """
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ MODEL_MANIFEST_FILE = "model_manifest.json"
 # Folder under <app root>/models -> the model setup downloads into it. Must match the ModelDownloadSpec entries
 # in bootstrap_launcher.py (a test keeps them in step).
 SETUP_MODEL_REPOS = {
+    "openai-turbo": "openai/whisper-large-v3-turbo",
+    "openai-small-en": "openai/whisper-small.en",
     "faster-whisper": "distil-whisper/distil-large-v3.5-ct2",
     "openvino-whisper": "OpenVINO/whisper-large-v3-turbo-int8-ov",
 }

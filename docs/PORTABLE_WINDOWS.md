@@ -14,8 +14,8 @@ OfflineMeetingTranscriber/
   config.json
   _internal/
   models/
-    faster-whisper/
-  resources/        (hash locks and model_manifest.json)
+    openai-turbo/     (or another selected model)
+  resources/        (hash locks, model manifest, conversion data and license)
   transcripts/
   offline_setup.md
 ```
@@ -41,13 +41,13 @@ The script copies `resources\` into the bundle. The app needs `model_manifest.js
 
 ## Add the model
 
-The first launch can download the default model if the laptop is online during setup. For an air-gapped laptop, copy a complete model folder into the bundle before transfer (see [offline_setup.md](offline_setup.md#3-download-the-speech-model-on-an-internet-connected-machine)):
+The first launch offers model selection. For an air-gapped laptop, copy a complete verified model folder into the bundle before transfer (see [offline setup](offline_setup.md#cpu-model-sources)). A Turbo installation uses this folder.
 
 ```text
-dist\OfflineMeetingTranscriber\models\faster-whisper
+dist\OfflineMeetingTranscriber\models\openai-turbo
 ```
 
-Keep the model folder beside the EXE, not inside `_internal`.
+Keep the models directory beside the EXE. Include both conversion resources if preparing the installer for direct OpenAI downloads. The OpenAI route was validated with the standalone Python launcher. Test the frozen build separately before distribution.
 
 ## Transfer to the laptop
 

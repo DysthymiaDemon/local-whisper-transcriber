@@ -122,6 +122,12 @@ Main app:
 - Do not require user to install drivers manually during setup.
 - If required runtime is missing, log clear reason and use CPU.
 
+## Radeon 740M follow-up (22 December 2026)
+
+Keep Turbo on CPU for this machine. Windows `vulkaninfo --summary` enumerated the integrated Radeon with Vulkan 1.4.329. The installed CTranslate2 4.8.4 wheel reported zero devices via `get_cuda_device_count()`. [CTranslate2 supports Windows ROCm builds](https://opennmt.net/CTranslate2/building_rocm_windows.html) for some AMD GPUs. [AMD's Ryzen Windows support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) does not list the Ryzen 5 PRO 8540U or Radeon 740M. This updates the broader CTranslate2 statement in the October notes below.
+
+The [CPU Turbo benchmark](docs/offline_setup.md#verification-notes) kept up with the live interval. The October DirectML measurements for Tiny and Small timed the encoder only. No complete GPU speed comparison is available. [whisper.cpp with Vulkan](https://github.com/ggml-org/whisper.cpp#vulkan-gpu-support) is a separate engine and remains untested here.
+
 ## AMD Radeon GPU Spike (2026-10-28)
 
 Result: not shipped. AMD laptops stay on the CPU model.
