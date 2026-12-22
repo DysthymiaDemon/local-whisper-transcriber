@@ -12,11 +12,13 @@ from typing import Callable
 
 # Label, CPU ceiling, label ink, track gradient, travel speed (track widths/s).
 LEVELS = (
+    ("Paused", 0, "#52525b", ("#e9e9ed",) * 3, 0),
     ("Light", 25, "#1667b7", ("#47afff", "#288cf6", "#2684f7"), 0.045),
     ("Medium", 50, "#1062ce", ("#149bff", "#117afa", "#316af9"), 0.18),
     ("High", 75, "#414ed0", ("#0285ff", "#3e6af7", "#6552eb"), 0.52),
     ("Ultra", 100, "#8041df", ("#0285ff", "#684df1", "#a14bf4"), 1.25),
 )
+LIGHT = 1
 
 
 def _image(master, width, height, pixel):
@@ -51,7 +53,7 @@ def _thumb(master, radius):
 
 def _spark(master, level, depth, scale):
     """A bright leading dot with a soft, tapered tail pointing against the motion."""
-    tail = round((0, 2, 7, 32)[level] * depth * scale)
+    tail = round((0, 0, 2, 7, 32)[level] * depth * scale)
     radius = (0.7 + depth * 0.7) * scale
     pad = math.ceil(radius * 3)
 
@@ -92,8 +94,8 @@ class SetupSpeedSlider(tk.Canvas):
                          highlightthickness=0, takefocus=True, cursor="hand2")
         self.change = change
         self.animate = animate
-        self.index = 0
-        self.position = 0.25
+        self.index = self.resume_index = LIGHT
+        self.position = self.percent / 100
         self.dragging = False
         self._timer = None
         self._last = time.monotonic()
@@ -117,9 +119,10 @@ class SetupSpeedSlider(tk.Canvas):
         self.bind("<FocusOut>", self._focus)
         for key, delta in (("Left", -1), ("Down", -1), ("Right", 1), ("Up", 1)):
             self.bind("<" + key + ">", lambda e, d=delta: self.select(self.index + d))
-        self.bind("<Home>", lambda e: self.select(0))
+        self.bind("<Home>", lambda e: self.select(LIGHT))
         self.bind("<End>", lambda e: self.select(len(LEVELS) - 1))
-        self.bind("<space>", lambda e: self.toggle_motion())
+        self.bind("<space>", lambda e: self._toggle_pause())
+        self.bind("<m>", lambda e: self.toggle_motion())
 
     @property
     def percent(self):
@@ -148,8 +151,8 @@ class SetupSpeedSlider(tk.Canvas):
         self._knob = self.create_image(0, 0)
         self._name = self.create_text(event.width / 2, 13*s, font=("Segoe UI", -round(16*s), "bold"))
         self._value = self.create_text(event.width / 2, 34*s, font=("Segoe UI", -round(13*s)), fill="#56565f")
-        self._motion_x = self._left + 14*s
-        self._motion_icon()
+        self._pause_x = self._left + 14*s
+        self._pause_icon()
         self._reset = self.create_text(self._left + self._width - 14*s, 22*s, text="↺", fill="#74747d",
                                        font=("Segoe UI Symbol", -round(21*s)))
         self._focus()
@@ -168,9 +171,9 @@ class SetupSpeedSlider(tk.Canvas):
         self.focus_set()
         if event.y < self._y - self._height:
             if abs(event.x - self.coords(self._reset)[0]) < 20 * self.scale_factor:
-                self.select(0)
-            elif abs(event.x - self._motion_x) < 20 * self.scale_factor:
-                self.toggle_motion()
+                self.select(LIGHT)
+            elif abs(event.x - self._pause_x) < 20 * self.scale_factor:
+                self._toggle_pause()
             return
         self.dragging = True
         self._focus()
@@ -178,8 +181,8 @@ class SetupSpeedSlider(tk.Canvas):
 
     def _drag(self, event):
         if self.dragging:
-            self.position = max(0.25, min(1, (event.x - self._x(0)) / (self._width - self._height)))
-            self.select(round(self.position * 4) - 1)
+            self.position = max(0, min(1, (event.x - self._x(0)) / (self._width - self._height)))
+            self.select(round(self.position * (len(LEVELS) - 1)))
 
     def _release(self, event):
         if self.dragging:
@@ -191,19 +194,28 @@ class SetupSpeedSlider(tk.Canvas):
         index = max(0, min(len(LEVELS) - 1, index))
         if index != self.index:
             if self.change(LEVELS[index][1]):
+                was_paused = self.percent == 0
+                if index == 0:
+                    self.resume_index = self.index
                 self.index = index
                 self._update_label()
+                if self.percent == 0:
+                    self._stop()
+                    self._pause_icon()
+                elif was_paused:
+                    self._pause_icon()
+                    self._start()
             else:
                 self.itemconfigure(self._name, text="CPU limit unchanged", fill="#a33b27")
                 self.position = self.percent / 100
-        if not self.animate and not self.dragging:
+        if (not self.animate or self.percent == 0) and not self.dragging:
             self.position = self.percent / 100
         self._paint()
 
     def _update_label(self):
         name, percent, ink, *_ = LEVELS[self.index]
         self.itemconfigure(self._name, text=name, fill=ink)
-        self.itemconfigure(self._value, text=f"{percent}% CPU limit")
+        self.itemconfigure(self._value, text=f"{percent}% CPU limit" if percent else "Drag right to resume")
 
     def _paint(self):
         if not self._width:
@@ -218,7 +230,7 @@ class SetupSpeedSlider(tk.Canvas):
             self._drawn = self._fill, fill, self.index
             for i, item in enumerate(self._ticks):
                 self.itemconfigure(item, fill="#acacb5" if i > self.index else "#a7c9ff",
-                                   state="hidden" if self.index == 3 else "normal")
+                                   state="hidden" if self.percent == 100 else "normal")
         r = round(18 * self.scale_factor)
         self.coords(self._knob, x, self._y)
         self.itemconfigure(self._knob, image=self._thumbs[self.dragging])
@@ -231,25 +243,27 @@ class SetupSpeedSlider(tk.Canvas):
             origin, y, speed, depth = star
             spark = self._sparks[self.index][depth]
             offset = (origin - speed * self._travel) % 1 * self._width
-            visible = 6 < offset < fill - spark.width() + 6
+            visible = self.percent > 0 and 6 < offset < fill - spark.width() + 6
             if visible:
                 self.coords(item, self._left + offset, self._y + y * self._height / 2)
             else:
                 self.coords(item, -spark.width(), 0)
 
-    def _motion_icon(self):
-        self.delete("motion")
-        x, s = self._motion_x, self.scale_factor
-        if self.animate:
+    def _pause_icon(self):
+        self.delete("pause")
+        x, s = self._pause_x, self.scale_factor
+        if self.percent:
             for dx in (-3, 3):
                 self.create_line(x+dx*s, 17*s, x+dx*s, 27*s, width=round(2*s), capstyle="round",
-                                 fill="#74747d", tags="motion")
+                                 fill="#74747d", tags="pause")
         else:
-            self.create_polygon(x-4*s, 16*s, x+6*s, 22*s, x-4*s, 28*s, fill="#74747d", tags="motion")
+            self.create_polygon(x-4*s, 16*s, x+6*s, 22*s, x-4*s, 28*s, fill="#74747d", tags="pause")
+
+    def _toggle_pause(self):
+        self.select(self.resume_index if not self.percent else 0)
 
     def toggle_motion(self):
         self.animate = not self.animate
-        self._motion_icon()
         if self.animate:
             self._start()
         else:
@@ -258,7 +272,7 @@ class SetupSpeedSlider(tk.Canvas):
             self._paint()
 
     def _start(self, event=None):
-        if self.animate and self._timer is None:
+        if self.animate and self.percent and self._timer is None and self.winfo_ismapped():
             self._last = time.monotonic()
             self._tick()
 
@@ -273,7 +287,7 @@ class SetupSpeedSlider(tk.Canvas):
                 self.position = target
         self._travel += elapsed * LEVELS[self.index][4]
         self._paint()
-        self._timer = self.after(24 if self.index == 3 else 33, self._tick)
+        self._timer = self.after(24 if self.percent == 100 else 33, self._tick)
 
     def _stop(self, event=None):
         if self._timer is not None:

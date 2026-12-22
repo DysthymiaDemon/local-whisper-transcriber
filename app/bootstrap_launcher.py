@@ -545,9 +545,9 @@ def pip_requirement_paths(root: Path, package_root: Path | None = None) -> list[
 def pip_install_command(root: Path, package_root: Path | None = None) -> list[str]:
     cmd = [
         sys.executable,
-        "-m",
-        "pip",
+        str(Path(__file__).with_name("setup_pip.py")),
         "install",
+        "--no-input",
         "--no-cache-dir",
         "--progress-bar",
         "on",
@@ -1878,7 +1878,7 @@ class _DiscardWriter:
         pass
 
 
-def _byte_progress_tqdm_class(byte_bars: list[Any]) -> type | None:
+def _byte_progress_tqdm_class(byte_bars: list[Any], checkpoint) -> type | None:
     """A tqdm class for snapshot_download that records its byte progress bar instead of drawing it.
 
     snapshot_download builds one shared byte bar (unit "B") from tqdm_class and every file download, hf_xet
@@ -1899,6 +1899,10 @@ def _byte_progress_tqdm_class(byte_bars: list[Any]) -> type | None:
             if self.unit == "B":
                 byte_bars.append(self)
 
+        def update(self, n=1):
+            checkpoint()
+            return super().update(n)
+
     return ByteProgressTqdm
 
 
@@ -1910,10 +1914,11 @@ def download_snapshot_with_progress(
     end_progress: int,
     on_event,
     downloader: Callable[..., str],
+    checkpoint=lambda: None,
 ) -> str:
     result: dict[str, Any] = {}
     byte_bars: list[Any] = []
-    byte_bar_class = _byte_progress_tqdm_class(byte_bars)
+    byte_bar_class = _byte_progress_tqdm_class(byte_bars, checkpoint)
 
     def worker() -> None:
         try:
@@ -1931,6 +1936,7 @@ def download_snapshot_with_progress(
                 kwargs["allow_patterns"] = list(spec.allow_patterns)
             if byte_bar_class is not None:
                 kwargs["tqdm_class"] = byte_bar_class
+            checkpoint()
             result["path"] = downloader(**kwargs)
         except BaseException as exc:  # pragma: no cover - propagated below
             result["error"] = exc
@@ -1946,6 +1952,7 @@ def download_snapshot_with_progress(
     thread.start()
 
     while thread.is_alive():
+        checkpoint()
         downloaded = downloaded_bytes()
         elapsed = time.time() - started
         filename = largest_file_name(staging, spec.repo_id)
@@ -1984,7 +1991,7 @@ def reusable_model(root: Path, spec: ModelDownloadSpec) -> bool:
     return True
 
 
-def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_event) -> str:
+def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_event, wait_if_paused=lambda: None) -> str:
     checkpoint = openai_models.CHECKPOINTS[spec.repo_id]
     entry = model_manifest_entry(spec.repo_id)
     if entry["revision"] != checkpoint.digest:
@@ -2002,6 +2009,7 @@ def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_ev
 
     def report(count: int) -> None:
         nonlocal last
+        wait_if_paused()
         percent = int(80 * count / checkpoint.size)
         if percent != last:
             last = percent
@@ -2014,20 +2022,25 @@ def stage_openai_model(root: Path, spec: ModelDownloadSpec, staging: Path, on_ev
             detail = "Installing verified Whisper.net Vulkan runtime from NuGet (39 MB)..."
             on_event(PipProgressEvent("Preparing AMD GPU", detail, 0, detail))
             try:
-                vulkan_assets.install_runtime(staging, find_local_ca_bundle(root))
+                vulkan_assets.install_runtime(staging, find_local_ca_bundle(root), checkpoint=wait_if_paused)
+            except SetupClosed:
+                raise
             except Exception as exc:
                 raise RuntimeError(f"Vulkan runtime from NuGet unavailable. Choose a CPU model or retry. {exc}") from exc
+        wait_if_paused()
         openai_models.download(checkpoint, source, report, find_local_ca_bundle(root))
         detail = "Checking SHA-256 and converting Whisper on this PC..."
         on_event(PipProgressEvent("Converting model", detail, 85, detail))
         recipe = resource_root(installer_source_root()) / (checkpoint.name + ".zlib")
-        openai_models.convert(checkpoint, source, staging, recipe, entry["recipe_sha256"], vulkan=spec.vulkan)
+        openai_models.convert(checkpoint, source, staging, recipe, entry["recipe_sha256"],
+                              vulkan=spec.vulkan, wait_if_paused=wait_if_paused)
     finally:
         source.unlink(missing_ok=True)
     return str(staging)
 
 
-def download_default_models(root: Path, on_event, downloader: Callable[..., str] | None = None) -> list[str]:
+def download_default_models(root: Path, on_event, downloader: Callable[..., str] | None = None,
+                            *, checkpoint=lambda: None) -> list[str]:
     package_path = local_package_dir(root)
     if package_path.exists() and str(package_path) not in sys.path:
         sys.path.insert(0, str(package_path))
@@ -2035,6 +2048,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
     model_downloads = active_model_downloads()
     total = len(model_downloads)
     for index, spec in enumerate(model_downloads, start=1):
+        checkpoint()
         target = root / spec.target_subdir
         clear_stale_model_rollback(spec, target)
         target.mkdir(parents=True, exist_ok=True)
@@ -2057,7 +2071,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
         direct = spec.repo_id in openai_models.CHECKPOINTS
         if direct:
             try:
-                returned_path = stage_openai_model(root, spec, staging, on_event)
+                returned_path = stage_openai_model(root, spec, staging, on_event, checkpoint)
             except Exception:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
@@ -2083,7 +2097,9 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
                     end_progress,
                     on_event,
                     downloader,
+                    checkpoint,
                 )
+        checkpoint()
         verify_downloaded_model(root, spec, staging, returned_path)
         check_detail = f"Checking {spec.repo_id} files against approved digests"
         on_event(PipProgressEvent("Verifying model", check_detail, end_progress, check_detail))
@@ -2094,6 +2110,8 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
                 f"Downloaded {spec.repo_id} does not match the approved model files, so it was not installed.\n"
                 + "\n".join(problems[:10])
             )
+        # Finish the replace/rollback transaction as a unit once it starts.
+        checkpoint()
         copy_staged_model_to_target(staging, target, spec.name, spec)
         if direct:
             shutil.rmtree(staging, ignore_errors=True)
@@ -2249,6 +2267,8 @@ def _cpu_capped_job_for(kernel32: Any, process_handle: int, percent: int) -> Any
 
 def _set_job_cpu_limit(job_handle: Any, percent: int, kernel32: Any | None = None) -> bool:
     """At 100% disable rate control but keep the job so the user can lower the limit again."""
+    if not 0 < percent <= 100:
+        return False
     try:
         kernel32 = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
         info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION()
@@ -2358,6 +2378,60 @@ def change_setup_cpu_limit(percent: int) -> bool:
     return False
 
 
+class SetupClosed(Exception):
+    """The user closed the setup window while work was paused."""
+
+
+class SetupControl:
+    """Coordinate the UI, setup worker and optional pip child without suspending Tk."""
+
+    def __init__(self):
+        self._running = threading.Event()
+        self._running.set()
+        self.closed = False
+        self.limit = SETUP_CPU_LIMIT_PERCENT
+
+    @property
+    def paused(self) -> bool:
+        return not self._running.is_set()
+
+    def checkpoint(self) -> None:
+        self._running.wait()
+        if self.closed:
+            raise SetupClosed()
+
+    def close(self) -> None:
+        self.closed = True
+        self._running.set()
+
+    def select(self, percent: int) -> bool:
+        if percent and percent != self.limit:
+            if not change_setup_cpu_limit(percent):
+                return False
+            self.limit = percent
+        # Keep the last real CPU limit throughout a pause. Zero is a slider
+        # position, never a rate passed to the job containing the UI.
+        if self.paused != (percent == 0):
+            with _pip_job_lock:
+                for process in ACTIVE_PIP_PROCESSES:
+                    if not self._signal_pip(process, pause=percent == 0):
+                        return False
+                if percent:
+                    self._running.set()
+                else:
+                    self._running.clear()
+        return True
+
+    @staticmethod
+    def _signal_pip(process, *, pause: bool) -> bool:
+        try:
+            process.stdin.write("P" if pause else "R")
+            process.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return process.poll() is not None
+
+
 def terminate_active_pip() -> None:
     """Stop pip when the user closes setup, so it does not keep writing to site-packages."""
     for process in list(ACTIVE_PIP_PROCESSES):
@@ -2369,7 +2443,8 @@ def terminate_active_pip() -> None:
 
 
 def run_pip_install(root: Path, on_event, package_root: Path | None = None,
-                    cpu_percent: int = SETUP_CPU_LIMIT_PERCENT) -> PipInstallResult:
+                    cpu_percent: int = SETUP_CPU_LIMIT_PERCENT, *,
+                    control: SetupControl | None = None) -> PipInstallResult:
     package_root = package_root or installer_source_root()
     if discard_packages_from_other_python(root):
         detail = f"Removed packages installed by a different Python; reinstalling for {current_package_python()}"
@@ -2378,9 +2453,12 @@ def run_pip_install(root: Path, on_event, package_root: Path | None = None,
     cmd = pip_install_command(root, package_root)
     command = subprocess.list2cmdline(cmd)
     on_event(PipProgressEvent("Running command", command, 0, command))
+    if control:
+        control.checkpoint()
     process = subprocess.Popen(
         cmd,
         cwd=str(package_root),
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -2390,6 +2468,8 @@ def run_pip_install(root: Path, on_event, package_root: Path | None = None,
     with _pip_job_lock:
         ACTIVE_PIP_PROCESSES.add(process)
         cpu_limited = not setup_cpu_cap_active() and apply_windows_cpu_limit(process, cpu_percent)
+        if control and control.paused:
+            control._signal_pip(process, pause=True)
     assert process.stdout is not None
     parser = PipProgressParser()
     recent_output: deque[str] = deque(maxlen=25)
@@ -2402,10 +2482,14 @@ def run_pip_install(root: Path, on_event, package_root: Path | None = None,
             recent_output.append(stripped)
             on_event(parser.parse(stripped))
         code = process.wait()
+        if control:
+            control.checkpoint()
     finally:
         with _pip_job_lock:
             ACTIVE_PIP_PROCESSES.discard(process)
             close_windows_cpu_limit(process)
+            if getattr(process, "stdin", None):
+                process.stdin.close()
     if code == 0:
         write_package_python_marker(root)
     return PipInstallResult(code, command, list(recent_output))
@@ -2720,9 +2804,23 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
 
     from setup_speed import SetupSpeedSlider
 
+    control = SetupControl()
+
     def change_cpu_limit(percent: int) -> bool:
-        changed = change_setup_cpu_limit(percent)
-        log_install(BOOTSTRAP_STEPS[0], "CPU limit change", {"percent": percent, "applied": changed})
+        was_paused = control.paused
+        changed = control.select(percent)
+        if changed and was_paused != control.paused:
+            message = "Setup paused" if control.paused else "Setup resumed"
+            log_install(current_step, message)
+            append_details_log(message)
+            if detail_bar_mode["indeterminate"]:
+                if control.paused:
+                    detail_bar.stop()
+                else:
+                    detail_bar.start(12)
+            render_steps()
+        else:
+            log_install(current_step, "CPU limit change", {"percent": percent, "applied": changed})
         return changed
 
     cpu_slider = SetupSpeedSlider(progress_frame, change_cpu_limit)
@@ -2731,9 +2829,9 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         cpu_slider.grid(row=6, column=0, sticky="ew", padx=18, pady=(0, 8))
 
     def start_setup_cpu_cap() -> None:
-        if not apply_setup_cpu_cap(cpu_slider.percent):
+        if not apply_setup_cpu_cap(control.limit):
             return
-        detail = f"Setup CPU limit: {cpu_slider.percent}% of total CPU"
+        detail = f"Setup CPU limit: {control.limit}% of total CPU"
         log_install(BOOTSTRAP_STEPS[0], "CPU limit", {"detail": detail})
         show_cpu_slider()
 
@@ -2858,7 +2956,8 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         if active and not detail_bar_mode["indeterminate"]:
             detail_bar.stop()
             detail_bar.configure(mode="indeterminate")
-            detail_bar.start(12)
+            if not control.paused:
+                detail_bar.start(12)
             detail_bar_mode["indeterminate"] = True
         elif not active and detail_bar_mode["indeterminate"]:
             detail_bar.stop()
@@ -2870,15 +2969,19 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         set_text(command_text, value)
         step_diagnostics[current_step].last_output = value
 
-    setup_closed = {"value": False}
-
     def run_on_ui(callback):
         if threading.current_thread() is ui_thread:
             return callback()
+        control.checkpoint()
         done = threading.Event()
         result = {}
 
         def wrapped() -> None:
+            if control.paused:
+                # The user may have paused between the worker's check and
+                # this UI turn. Leave the slider visible and responsive.
+                window.after(100, wrapped)
+                return
             try:
                 result["value"] = callback()
             except Exception as exc:  # pragma: no cover - defensive UI bridge
@@ -2891,8 +2994,8 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         except tk.TclError as exc:
             raise RuntimeError("Setup window was closed.") from exc
         while not done.wait(0.25):
-            if setup_closed["value"]:
-                raise RuntimeError("Setup window was closed.")
+            if control.closed:
+                raise SetupClosed()
         if "error" in result:
             raise result["error"]
         return result.get("value")
@@ -2971,8 +3074,8 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                 "Package or model install is in progress. Closing now can leave a half-installed setup.\n\nClose anyway?",
             ):
                 return
-        setup_closed["value"] = True
         terminate_active_pip()
+        control.close()
         window.destroy()
 
     def return_to_picker():
@@ -2999,6 +3102,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         launch_now_button.pack_forget()
 
     def render_steps() -> None:
+        symbol = "Ⅱ" if control.paused else spinner_frames[spinner_index % len(spinner_frames)]
         overall_progress_value.set(weighted_overall_progress(step_states, step_progress_values))
         for step, label in task_labels.items():
             state = step_states[step]
@@ -3009,16 +3113,21 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
             elif state == StepState.ERROR:
                 label.config(text=f"× {step}", fg="#b00020")
             elif state == StepState.RUNNING:
-                label.config(text=f"{spinner_frames[spinner_index % len(spinner_frames)]} {step}", fg="#1f6feb")
+                label.config(text=f"{symbol} {step}", fg="#1f6feb")
             else:
                 label.config(text=f"○ {step}", fg="#555555")
-        if step_states.get(current_step) == StepState.RUNNING:
-            detail_title.config(text=f"{spinner_frames[spinner_index % len(spinner_frames)]} {current_step}")
+        if control.paused:
+            detail_title.config(text="Setup paused")
+        elif step_states.get(current_step) == StepState.RUNNING:
+            detail_title.config(text=f"{symbol} {current_step}")
+        elif not final_message_active.get():
+            detail_title.config(text=current_step)
 
     def tick_spinner() -> None:
         nonlocal spinner_index
-        spinner_index += 1
-        render_steps()
+        if not control.paused:
+            spinner_index += 1
+            render_steps()
         if not final_message_active.get():
             window.after(90, tick_spinner)
 
@@ -3066,8 +3175,10 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
 
         run_on_ui(apply_message)
         time.sleep(IMPORTANT_MESSAGE_SECONDS)
+        control.checkpoint()
 
     def update_from_pip(event: PipProgressEvent) -> None:
+        control.checkpoint()
         log_install(
             BOOTSTRAP_STEPS[3],
             event.phase,
@@ -3121,9 +3232,10 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                 step_progress_values[BOOTSTRAP_STEPS[3]] = detail_progress_value.get()
             render_steps()
 
-        window.after(0, apply_event)
+        run_on_ui(apply_event)
 
     def update_from_model_download(event: PipProgressEvent) -> None:
+        control.checkpoint()
         log_install(
             BOOTSTRAP_STEPS[4],
             event.phase,
@@ -3150,7 +3262,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                 set_detail_bar_indeterminate(True)
             render_steps()
 
-        window.after(0, apply_event)
+        run_on_ui(apply_event)
 
     def finish_with_launch_countdown() -> None:
         final_message_active.set(True)
@@ -3171,7 +3283,7 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
             launched["value"] = True
             step_states[BOOTSTRAP_STEPS[-1]] = StepState.DONE
             (root / SETUP_MARKER).write_text("complete\n", encoding="utf-8")
-            setup_closed["value"] = True
+            control.close()
             window.destroy()
             raise SystemExit(launch_gui(root))
 
@@ -3249,15 +3361,16 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                     log_install(BOOTSTRAP_STEPS[3], "Running pip command", {"command": command})
                     run_on_ui(show_command)
                     time.sleep(IMPORTANT_MESSAGE_SECONDS)
+                    control.checkpoint()
                     pip_tracker["value"] = PipInstallProgressTracker()
                     set_sensitive_install_phase(True)
                     try:
                         # Corporate HTTPS inspection: trust the Windows certificate store for pip downloads.
                         configure_download_tls(root)
-                        result = run_pip_install(root, update_from_pip, package_root, cpu_slider.percent)
+                        result = run_pip_install(root, update_from_pip, package_root, control.limit, control=control)
                     finally:
                         set_sensitive_install_phase(False)
-                        if not setup_cpu_cap_active():
+                        if not setup_cpu_cap_active() and not control.closed:
                             run_on_ui(cpu_slider.grid_remove)
                     if result.code != 0:
                         log_path = write_setup_error_log(
@@ -3291,7 +3404,11 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                 set_step(BOOTSTRAP_STEPS[4], StepState.RUNNING, message, 0)
                 try:
                     set_sensitive_install_phase(True)
-                    downloaded = [] if custom_model else download_default_models(root, update_from_model_download)
+                    downloaded = [] if custom_model else download_default_models(
+                        root, update_from_model_download, checkpoint=control.checkpoint
+                    )
+                except SetupClosed:
+                    return
                 except Exception as exc:
                     log_path = write_setup_error_log(
                         root,
@@ -3343,8 +3460,12 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
                     apply_backend_config(root / "config.json", active_backend())
                     log_install(BOOTSTRAP_STEPS[6], f"Selected {active_backend().label}")
                 set_step(BOOTSTRAP_STEPS[6], StepState.DONE, "Setup complete", 100)
-            window.after(0, finish_with_launch_countdown)
+            run_on_ui(finish_with_launch_countdown)
+        except SetupClosed:
+            return
         except Exception as exc:
+            if control.closed:
+                return
             log_path = write_setup_error_log(root, current_step, f"Setup failed: {exc}")
             message = f"Setup failed:\n{exc}"
             window.after(0, lambda: set_step(current_step, StepState.ERROR, f"{message}\nError details saved to {log_path}", 100))

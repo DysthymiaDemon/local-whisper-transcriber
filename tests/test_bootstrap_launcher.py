@@ -636,7 +636,9 @@ class BootstrapLauncherTests(unittest.TestCase):
 
         self.assertIn('NPM_DOTS5_SPINNER_FRAMES = ("⠋", "⠙", "⠚", "⠞", "⠖", "⠦", "⠴", "⠲", "⠳", "⠓")', source)
         self.assertIn("spinner_frames = list(NPM_DOTS5_SPINNER_FRAMES)", source)
-        self.assertIn('detail_title.config(text=f"{spinner_frames[spinner_index % len(spinner_frames)]} {current_step}")', source)
+        self.assertIn('symbol = "Ⅱ" if control.paused else spinner_frames[spinner_index % len(spinner_frames)]', source)
+        self.assertIn('detail_title.config(text=f"{symbol} {current_step}")', source)
+        self.assertIn('detail_title.config(text="Setup paused")', source)
 
     def test_setup_confirmation_mentions_disk_space(self):
         self.addCleanup(bootstrap_launcher_module.set_install_backend, None)
@@ -1358,8 +1360,8 @@ class BootstrapLauncherTests(unittest.TestCase):
 
     def test_setup_cpu_cap_is_on_by_default(self):
         self.assertEqual(bootstrap_launcher_module.SETUP_CPU_LIMIT_PERCENT, 25)
-        from setup_speed import LEVELS
-        self.assertEqual(LEVELS[0][1], bootstrap_launcher_module.SETUP_CPU_LIMIT_PERCENT)
+        from setup_speed import LEVELS, LIGHT
+        self.assertEqual(LEVELS[LIGHT][1], bootstrap_launcher_module.SETUP_CPU_LIMIT_PERCENT)
 
     def test_ensure_portable_layout_uses_external_template_root(self):
         with tempfile.TemporaryDirectory() as runtime_tmp, tempfile.TemporaryDirectory() as source_tmp:
@@ -2405,7 +2407,7 @@ class BootstrapLauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             bootstrap_launcher_module,
             "_byte_progress_tqdm_class",
-            side_effect=lambda bars: lambda **kwargs: FakeByteBar(bars, **kwargs),
+            side_effect=lambda bars, checkpoint: lambda **kwargs: FakeByteBar(bars, **kwargs),
         ), patch.object(bootstrap_launcher_module, "MODEL_DOWNLOAD_POLL_SECONDS", 0.01):
             staging = Path(tmp)
             bootstrap_launcher_module.download_snapshot_with_progress(

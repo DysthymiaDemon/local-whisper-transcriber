@@ -75,7 +75,7 @@ def check_source(checkpoint: Checkpoint, path: Path) -> None:
         raise RuntimeError("OpenAI checkpoint size or SHA-256 mismatch. Refusing to convert.")
 
 
-def _populate(spec, arrays, np):
+def _populate(spec, arrays, np, wait_if_paused):
     """Map OpenAI attention projections to the fused QKV / KV layers used by CT2."""
     def linear(layer, prefix):
         layer.weight = arrays.pop(prefix + ".weight")
@@ -108,6 +108,7 @@ def _populate(spec, arrays, np):
         module.position_encodings.encodings = arrays.pop(name + ".positional_embedding")
         norm(module.layer_norm, "encoder.ln_post" if name == "encoder" else "decoder.ln")
         for i, layer in enumerate(module.layer):
+            wait_if_paused()
             prefix = f"{name}.blocks.{i}"
             attention(layer.self_attention, prefix + ".attn", False)
             if name == "decoder":
@@ -119,7 +120,7 @@ def _populate(spec, arrays, np):
         raise ValueError("Unexpected tensors in Whisper conversion recipe")
 
 
-def _write_ggml(path: Path, filters: Path, data: dict, arrays: dict, np) -> None:
+def _write_ggml(path: Path, filters: Path, data: dict, arrays: dict, np, wait_if_paused) -> None:
     """Write whisper.cpp's FP16 format using the same verified tensor map as the CPU model."""
     if file_sha256(filters) != "7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c":
         raise RuntimeError("Whisper mel filter resource failed verification.")
@@ -144,6 +145,7 @@ def _write_ggml(path: Path, filters: Path, data: dict, arrays: dict, np) -> None
             out.write(struct.pack("<i", len(raw)))
             out.write(raw)
         for name, tensor in arrays.items():
+            wait_if_paused()
             bias = name in ("encoder.conv1.bias", "encoder.conv2.bias")
             if bias:
                 tensor = tensor.reshape(-1, 1)
@@ -155,8 +157,10 @@ def _write_ggml(path: Path, filters: Path, data: dict, arrays: dict, np) -> None
 
 
 def convert(checkpoint: Checkpoint, source: Path, output: Path, recipe: Path, expected_recipe: str,
-            *, vulkan: bool = False) -> None:
+            *, vulkan: bool = False, wait_if_paused: Callable[[], None] = lambda: None) -> None:
+    wait_if_paused()
     check_source(checkpoint, source)
+    wait_if_paused()
     raw = recipe.read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected_recipe:
         raise RuntimeError("Whisper conversion resource failed SHA-256 verification. Reinstall the launcher.")
@@ -179,14 +183,17 @@ def convert(checkpoint: Checkpoint, source: Path, output: Path, recipe: Path, ex
         arrays[name] = np.ndarray(shape, dtype="<f2", buffer=mapped, offset=offset,
                                   strides=tuple(s * 2 for s in stride))
     if vulkan:
-        _write_ggml(output / "vulkan" / "ggml.bin", recipe.with_name("mel_filters.npz"), data, arrays, np)
-    _populate(spec, arrays, np)
+        _write_ggml(output / "vulkan" / "ggml.bin", recipe.with_name("mel_filters.npz"), data, arrays, np,
+                    wait_if_paused)
+    _populate(spec, arrays, np, wait_if_paused)
     tokenizer = Tokenizer.from_str(data["tokenizer"])
     spec.register_vocabulary([tokenizer.id_to_token(i) for i in range(dims["n_vocab"])])
     for key, value in data["config"].items():
         setattr(spec.config, key, value)
     spec.validate()
+    wait_if_paused()
     spec.optimize(quantization="int8")
+    wait_if_paused()
     output.mkdir(parents=True, exist_ok=True)
     spec.save(str(output))
     (output / "tokenizer.json").write_bytes(data["tokenizer"].encode("utf-8"))

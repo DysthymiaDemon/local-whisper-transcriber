@@ -21,18 +21,19 @@ LIBRARIES = {
 }
 
 
-def install_runtime(staging: Path, ca_bundle=None) -> None:
+def install_runtime(staging: Path, ca_bundle=None, *, checkpoint=lambda: None) -> None:
     from openai_models import download_exact
 
     archive = staging / "vulkan.nupkg"
     try:
-        download_exact(PACKAGE_URL, PACKAGE_SIZE, archive, lambda _: None, ca_bundle)
+        download_exact(PACKAGE_URL, PACKAGE_SIZE, archive, lambda _: checkpoint(), ca_bundle)
         if file_sha256(archive) != PACKAGE_SHA256:
             raise RuntimeError("Vulkan runtime package failed SHA-256 verification.")
         folder = staging / "vulkan"
         folder.mkdir()
         with zipfile.ZipFile(archive) as package:
             for name in LIBRARIES:
+                checkpoint()
                 with package.open("build/win-x64/" + name) as src, (folder / name).open("xb") as out:
                     shutil.copyfileobj(src, out)
         if verify_files(folder, {"files": LIBRARIES}):

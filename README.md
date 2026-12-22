@@ -19,7 +19,9 @@ You need Python 3.13 (64-bit). On a managed laptop, install it from the company 
 4. Click **Install**. Setup downloads the required packages and selected model, then converts OpenAI models locally. The CPU slider starts at **Light** (25%). Drag it to **Medium** (50%), **High** (75%) or **Ultra** (100%). Ultra removes the setup limit. Actual CPU use depends on the work in progress.
 5. Wait for Meeting Scribe to open. Future launches reuse the verified model offline. If a host denies access, click **Choose another model**, select an allowed source and click **Install** again. **Retry this step** repeats the same download.
 
-You can lower the CPU limit again while setup runs. Press the arrow keys to change levels, **Home** or **↺** to reset, and **End** for Ultra. **Space** or the pause icon toggles the animation without changing CPU use limits. Windows may allow a limit only during package installation. The slider appears while a limit can be adjusted and has no effect on transcription.
+**Click Ⅱ, press Space with the slider focused, or drag all the way left past Light to pause setup.** Click **▶** or press **Space** to resume at the previous speed. Drag right to choose a different speed. Setup pauses at the next safe point. A file operation already underway may finish first. If a server closes the connection during a long pause, use **Retry this step**.
+
+The arrow keys change levels. **Home** or **↺** returns to Light, and **End** selects Ultra. Press **M** with the slider focused to toggle only the animation. Windows may allow a limit only during package installation. The slider appears while a limit can be adjusted and has no effect on transcription.
 
 ## Using the app
 
@@ -161,7 +163,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `148ec3318aa7d4a0c56c690a4f83c0ca05db7da3f5240c282fe4304f1bbf9a0c`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `a38668e5bc6dcbadc5f74905521a9a8072fd55d5424dc91cc192f2281ceb58e6`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
