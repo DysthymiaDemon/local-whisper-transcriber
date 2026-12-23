@@ -102,6 +102,10 @@ def load_portable_config(root: Path | None = None) -> EngineConfig:
 
     allowed = set(EngineConfig.__dataclass_fields__.keys())
     overrides: dict[str, Any] = {key: value for key, value in raw.items() if key in allowed}
+    # Only an explicit JSON null opts into language detection. Ignore malformed overrides.
+    language = overrides.get("language")
+    if language is not None and (not isinstance(language, str) or not language.strip()):
+        del overrides["language"]
     if _uses_generated_latency_defaults(raw):
         overrides["chunk_seconds"] = config.chunk_seconds
         overrides["overlap_seconds"] = config.overlap_seconds

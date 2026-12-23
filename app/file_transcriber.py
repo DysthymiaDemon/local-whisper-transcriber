@@ -13,7 +13,7 @@ from typing import Callable, Iterable, Iterator
 
 from transcriber_engine import (
     AtomicTranscriptWriter, DuplicateSuppressor, EngineConfig, TranscriptStore,
-    load_whisper_model, transcription_segment_is_usable,
+    audio_chunk_has_activity, load_whisper_model, transcription_segment_is_usable,
 )
 from win_job import close_job, contain_process
 
@@ -294,21 +294,29 @@ class FileTranscriptionWorker:
                 )):
                     if self.cancelled.is_set():
                         break
-                    segments, _ = model.transcribe(
-                        samples, language=self.config.language, vad_filter=False,
-                        word_timestamps=False, beam_size=1, condition_on_previous_text=False,
-                        no_speech_threshold=0.6, log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
-                    )
-                    if getattr(model, "fallback_reason", "") != fallback:
-                        fallback = model.fallback_reason
-                        self.callback("model_fallback", {"message": fallback})
+                    segments = ()
+                    if audio_chunk_has_activity(samples):
+                        segments, _ = model.transcribe(
+                            samples, language=self.config.language, vad_filter=False,
+                            word_timestamps=False, beam_size=1, condition_on_previous_text=False,
+                            no_speech_threshold=0.6, log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
+                        )
+                        if getattr(model, "fallback_reason", "") != fallback:
+                            fallback = model.fallback_reason
+                            self.callback("model_fallback", {"message": fallback})
+                    has_speech = False
                     for segment in segments:
                         text = getattr(segment, "text", "").strip()
+                        if not transcription_segment_is_usable(segment, text):
+                            continue
+                        has_speech = True
                         begin = start + float(getattr(segment, "start", 0.0))
                         end = start + float(getattr(segment, "end", len(samples) / 16000))
-                        if transcription_segment_is_usable(segment, text) and not duplicates.is_duplicate(begin, text):
+                        if not duplicates.is_duplicate(begin, text):
                             row = self.store.add_transcript(index, begin, end, text)
                             self.callback("transcript", {"row": row})
+                    if not has_speech:
+                        self.callback("log", {"message": f"No speech detected in chunk {index}"})
                     saved_path = writer.refresh_with_recovery(self.store.snapshot())
                     if saved_path != self.output_path:
                         raise OSError(f"Cannot save requested output. Partial transcript recovered to {saved_path}")
@@ -329,4 +337,6 @@ class FileTranscriptionWorker:
             guidance = " Complete local runtime setup before transcribing files." if isinstance(exc, ImportError) else ""
             self.callback("error", {"message": f"File transcription failed: {exc}{guidance}"})
         finally:
+            if writer.backup_error:
+                self.callback("error", {"message": writer.backup_error})
             self.callback("file_finished", {"outcome": outcome, "output_path": str(saved_path) if saved_path else None})

@@ -35,6 +35,8 @@ PAYLOAD_FILES = (
     "app/vulkan_model.py",
     "app/vulkan_worker.py",
     "app/win_job.py",
+    "app/win_storage.py",
+    "app/win_transcript.py",
     "resources/OpenAI-Whisper-LICENSE.txt",
     "resources/config.template.json",
     "resources/large-v3-turbo.zlib",

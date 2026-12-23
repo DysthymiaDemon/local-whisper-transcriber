@@ -2,9 +2,13 @@
 
 ## Current controls for launcher, models and audio
 
-The standalone build checks an explicit release file list and rejects links. The launcher starts in isolated mode and uses a per-user installation under `%LOCALAPPDATA%` by default. An explicit installation root must have trusted permissions. The launcher checksum still needs a trusted source.
+The standalone build checks an explicit release file list and rejects links. The launcher starts in isolated mode and uses a per-user installation under `%LOCALAPPDATA%` by default. An explicit installation root must have trusted permissions. The launcher checksum still needs a trusted source. OneDrive installations use a fresh local package directory and leave legacy synced or migrated packages inactive. A Python version marker alone cannot authorize importing those packages.
 
-Setup installs only the approved file list and writes local metadata. Managed model checks bind the backend to the manifest before construction and on fallback. OpenVINO uses a separate per-user cache keyed by the verified revision, device and runtime. Transferred cache files are ignored.
+Setup installs only the approved file list and writes local metadata. It bounds metadata reads and verifies the OpenVINO configuration before decoding it. Conflicting managed folder identities block use and replacement. Setup and inference check the backend's input files against the manifest. OpenVINO uses a separate per-user cache keyed by the verified revision, device and runtime. Transferred cache files are ignored.
+
+The Vulkan worker copies the required DLLs and GPU model into a fresh private directory under the local profile, verifies the copies and loads only those paths. The parent stops the worker before cleanup. A crash can leave private copies on disk. This protection assumes the user's profile, the application and the Windows account are trusted.
+
+On Windows, the transcript writer checks the temporary file's permissions before writing text. It preserves the original access list when replacing an existing transcript and attempts recovery in a separate private profile directory on failure. Cloud sharing, retention and permissions applied after publication remain external controls.
 
 System audio selection uses the exact Windows endpoint ID. Pausing clears pending blocks and invalidates active recorders. The saved-media decoder requires a start signal, opens one read-only recording, restricts input formats and denies secondary opens. Shutdown releases queued PCM and waits for both readers. Native code still runs with the user's permissions. The original review below describes the earlier implementation.
 

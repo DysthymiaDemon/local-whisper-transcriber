@@ -122,6 +122,18 @@ class PortableConfigTests(unittest.TestCase):
         self.assertEqual(config.chunk_seconds, 12)
         self.assertEqual(config.overlap_seconds, 3)
 
+    def test_only_explicit_null_enables_language_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for language, expected in (("", "en"), ("   ", "en"), (False, "en"), ("fr", "fr"), (None, None)):
+                with self.subTest(language=language):
+                    raw = {"language": language, "input_device": 3}
+                    (root / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+                    config, problem = load_portable_config_safely(root)
+                    self.assertIsNone(problem)
+                    self.assertEqual(config.language, expected)
+                    self.assertEqual(config.input_device, 3)
+
     def test_output_endpoint_round_trips_and_legacy_selection_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

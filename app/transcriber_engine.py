@@ -29,6 +29,7 @@ from model_integrity import (
     manifest_entry,
     verify_managed_model,
 )
+from win_transcript import TranscriptBackupError
 
 
 MIC_SILENCE_RMS_THRESHOLD = 0.0001
@@ -650,14 +651,12 @@ def merge_timestamped_pieces(pieces: list[tuple[str, float, float]]) -> list[Sim
 
 def _openvino_cache_dir(model_dir: str, repo_id: str | None, device: str) -> Path | None:
     """Only a verified revision can share compiled blobs across launches."""
-    local = os.environ.get("LOCALAPPDATA")
-    if not repo_id or not local:
+    from win_storage import private_runtime_root
+
+    if not repo_id:
         return None
-    base = Path(local)
     try:
-        if (not base.is_absolute() or base.is_symlink() or base.is_junction()
-                or base.resolve().drive.startswith("\\\\")):
-            return None
+        base = private_runtime_root()
         revision = manifest_entry(load_model_manifest(), repo_id)["revision"]
         key = (
             repo_id, revision, device,
@@ -721,14 +720,12 @@ class OpenVinoWhisperModel:
 
     def transcribe(self, samples: Any, **kwargs: Any) -> tuple[list[Any], Any]:
         language = kwargs.get("language", self.language)
-        options: dict[str, Any] = {"task": "transcribe", "return_timestamps": True}
-        if language:
-            # large-v3-turbo is multilingual; pinning the language stops drift into other languages.
-            options["language"] = f"<|{language}|>"
+        language_options = {"language": f"<|{language}|>"} if language else {}
         try:
-            result = self.pipeline.generate(samples, **options)
+            result = self.pipeline.generate(samples, task="transcribe", return_timestamps=True, **language_options)
         except (TypeError, RuntimeError):
-            result = self.pipeline.generate(samples)
+            # Older pipelines may reject timestamp options. Never retry a pinned language in auto mode.
+            result = self.pipeline.generate(samples, **language_options)
         try:
             duration = len(samples) / 16000.0
         except Exception:
@@ -756,10 +753,18 @@ class AtomicTranscriptWriter:
     def __init__(self, path: str):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self.backup_error: str | None = None
 
     def refresh(self, rows: list[TranscriptRow]) -> None:
         with self._lock:
-            self._write_atomic(self.path, rows)
+            if self.backup_error:
+                # Never recreate a displaced target with a different access list.
+                raise OSError(self.backup_error)
+            try:
+                self._write_atomic(self.path, rows)
+            except TranscriptBackupError as exc:
+                self.backup_error = str(exc)
+                raise
 
     def refresh_with_recovery(self, rows: list[TranscriptRow]) -> Path:
         try:
@@ -770,6 +775,14 @@ class AtomicTranscriptWriter:
 
     def write_recovery(self, rows: list[TranscriptRow]) -> Path:
         with self._lock:
+            if os.name == "nt":
+                from win_storage import private_runtime_root
+
+                # Keep failed saves out of the destination's sharing and sync policy.
+                directory = Path(tempfile.mkdtemp(prefix="MeetingScribe-Recovery-", dir=private_runtime_root()))
+                recovery = directory / "transcript.recovery.txt"
+                self._write_atomic(recovery, rows)
+                return recovery
             suffix = self.path.suffix or ".txt"
             timestamp = time.strftime("%Y%m%d-%H%M%S")
             recovery = self.path.with_name(f"{self.path.stem}.{timestamp}.recovery{suffix}")
@@ -789,19 +802,23 @@ class AtomicTranscriptWriter:
 
     def _write_atomic(self, target: Path, rows: list[TranscriptRow]) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            dir=str(target.parent),
-            text=True,
-        )
+        if os.name == "nt":
+            from win_transcript import private_temp, publish
+
+            fd, tmp_name = private_temp(target.parent)
+        else:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+            publish = os.replace
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 self._write_rows(handle, rows)
-            os.replace(tmp_name, target)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+            publish(tmp_name, target)
+        except BaseException as exc:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError as cleanup:
+                raise TranscriptBackupError(f"{exc}. Could not remove {tmp_name}: {cleanup}") from exc
+            raise
 
 
 def format_timestamp(seconds: float) -> str:
@@ -1133,6 +1150,8 @@ class MeetingTranscriberEngine:
                             raise RuntimeError("Playback endpoint changed before recording started.")
                         while not self._stop_event.is_set():
                             with blocks_lock:
+                                if device_id not in device_blocks:
+                                    return
                                 generation = self._loopback_generation
                             if self._pause_event.is_set():
                                 self._stop_event.wait(0.05)
@@ -1144,6 +1163,8 @@ class MeetingTranscriberEngine:
                                 while not self._stop_event.is_set():
                                     block = np.asarray(recorder.record(numframes=block_frames), dtype=np.float32)
                                     with blocks_lock:
+                                        if device_id not in device_blocks:
+                                            return  # Retired while the native read was in progress.
                                         if generation != self._loopback_generation or self._stop_event.is_set():
                                             break
                                         # Some meeting apps play voices on one side only.
@@ -1162,11 +1183,18 @@ class MeetingTranscriberEngine:
                 except Exception:
                     if first_scan:
                         raise
-                    if device is not None and not missing_output:
+                    if device is None:
+                        return  # A failed All outputs scan tells us nothing about the active devices.
+                    if not missing_output:
                         self._emit("log", {"message": "Selected output unavailable. Reconnect it or choose another output."})
-                        missing_output = True
-                    return
-                missing_output = False
+                    speakers = []
+                missing_output = device is not None and not speakers
+                # Removing a queue discards buffered audio and retires its producer.
+                # Wait for the old thread to exit before reusing a reconnected ID.
+                active_ids = {speaker.id for speaker in speakers}
+                with blocks_lock:
+                    for device_id in device_blocks.keys() - active_ids:
+                        del device_blocks[device_id]
                 for speaker in speakers:
                     device_id = str(speaker.id)
                     running = device_threads.get(device_id)
@@ -1196,7 +1224,7 @@ class MeetingTranscriberEngine:
                         listen_to_new_devices(first_scan=False)
                         next_scan = now + LOOPBACK_RESCAN_SECONDS
                     with blocks_lock:
-                        live = [device_id for device_id, thread in device_threads.items() if thread.is_alive()]
+                        live = [device_id for device_id in device_blocks if device_threads[device_id].is_alive()]
                         pending = [blocks for blocks in device_blocks.values() if blocks]
                         # Mix once every live device has its next block, or after a short wait so one stalled
                         # device cannot hold up the rest. Idle devices deliver silence, so they add nothing.
@@ -1421,7 +1449,7 @@ class MeetingTranscriberEngine:
                     },
                 )
                 return recovery_path
-            if not self._transcript_save_error_reported:
+            if not self._transcript_save_error_reported or isinstance(exc, TranscriptBackupError):
                 self._transcript_save_error_reported = True
                 self._emit(
                     "error",

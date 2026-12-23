@@ -18,16 +18,17 @@ py -3.13 -m pip download --require-hashes --only-binary=:all: --no-deps ^
   -r .\resources\requirements.lock.txt -d wheelhouse
 ```
 
-On the laptop, install the wheels into the app's private package folder. This is the folder setup would use. pip checks every wheel against the lock again, so a file changed on the way is refused:
+Copy the wheelhouse to a directory on the laptop whose full path contains no spaces. The example uses `C:\wheelhouse`. After transferring the model in step 3, run the following in Command Prompt from the folder containing the launcher. Setup will install from the wheelhouse, verify the locked hashes and record the Python version for later launches.
 
 ```bat
-py -3.13 -m pip install --no-index --find-links wheelhouse ^
-  --require-hashes --only-binary=:all: --no-deps ^
-  --target "%LOCALAPPDATA%\OfflineMeetingTranscriber\.runtime\site-packages" ^
-  -r .\resources\requirements.lock.txt
+set "PIP_NO_INDEX=1"
+set "PIP_FIND_LINKS=C:\wheelhouse"
+py -3.13 -I "Open Offline Meeting Transcriber.pyw" --setup
 ```
 
-The launcher now defaults to `%LOCALAPPDATA%\OfflineMeetingTranscriber`. For an explicit installation inside OneDrive, use `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntime\site-packages` as the target.
+The launcher defaults to `%LOCALAPPDATA%\OfflineMeetingTranscriber`. For an explicit installation inside OneDrive, append `--install-root "C:\path\to\your\installation"` to the launch command. Setup puts packages in `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntimeV2\site-packages` and ignores packages in the old OneDrive and local runtime directories.
+
+For OneDrive installs only, setup also appends `V2` to the final folder name set by `LOCAL_WHISPER_RUNTIME_ROOT` or `LOCAL_WHISPER_RUNTIME_APP_FOLDER_NAME`. For example, `C:\Private\Runtime` becomes `C:\Private\RuntimeV2`. Use a private location outside OneDrive and leave any earlier packages in place.
 
 ## 3. Download the speech model on an internet-connected machine
 

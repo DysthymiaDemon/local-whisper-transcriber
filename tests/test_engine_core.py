@@ -6,7 +6,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
@@ -16,6 +16,7 @@ from transcriber_engine import (
     AtomicTranscriptWriter,
     DuplicateSuppressor,
     CAPTURE_MODE_LOOPBACK,
+    CAPTURE_MODE_MIXED,
     EngineConfig,
     InputBlockBuffer,
     MeetingTranscriberEngine,
@@ -85,7 +86,9 @@ class AtomicTranscriptWriterTests(unittest.TestCase):
             path = os.path.join(tmp, "meeting_transcript.txt")
             writer = AtomicTranscriptWriter(path)
 
-            with patch.object(writer, "refresh", side_effect=PermissionError("locked")):
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}), patch.object(
+                writer, "refresh", side_effect=PermissionError("locked")
+            ):
                 recovery_path = writer.refresh_with_recovery(store.rows)
 
             with open(recovery_path, "r", encoding="utf-8") as handle:
@@ -466,6 +469,36 @@ class EngineConfigTests(unittest.TestCase):
         self.assertIs(first, third)
         self.assertEqual(first.transcribe_calls, 1)
 
+    def test_warmup_and_live_capture_work_without_onnx_vad(self):
+        from transcriber_engine import clear_whisper_model_cache, preload_whisper_model
+
+        self.addCleanup(clear_whisper_model_cache)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_model_files(tmp)
+            config = EngineConfig(whisper_model_dir=tmp, output_file=os.path.join(tmp, "out.txt"))
+            engine = MeetingTranscriberEngine(config)
+            model = SimpleNamespace(transcribe=Mock(return_value=([], None)))
+            events = []
+            engine.on_event(lambda kind, payload: events.append((kind, payload)))
+            with (
+                patch.dict(sys.modules, {"onnxruntime": None}),
+                patch("transcriber_engine._force_offline_mode"),
+                patch("transcriber_engine.load_whisper_model", return_value=model),
+                patch("threading.Thread.start", side_effect=lambda: events.append(("started", {}))),
+            ):
+                preload_whisper_model(config)
+                engine.start()
+                engine._transcription_queue.put(AudioChunk(0, 0.0, [0.1] * 16000, 16000))
+                engine._transcription_queue.put(None)
+                engine._transcription_loop()
+
+        before_start = events[:events.index(("started", {}))]
+        logs = [payload["message"] for kind, payload in before_start if kind == "log"]
+        self.assertTrue(any("ONNX" in msg and "disabled" in msg for msg in logs))
+        self.assertEqual(model.transcribe.call_count, 2)
+        for invocation in model.transcribe.call_args_list:
+            self.assertIs(invocation.kwargs["vad_filter"], False)
+
     def test_unloaded_model_is_built_again_on_next_load(self):
         from transcriber_engine import clear_whisper_model_cache, load_whisper_model, unload_whisper_model
 
@@ -676,12 +709,61 @@ class EngineConfigTests(unittest.TestCase):
         substitute.assert_called_with(id="{A}", include_loopback=True)
         self.assertEqual(fake_sc.opened, [])
 
-    def _run_loopback_recording(self, tmp, fake_sc, until=None, system_device_id=None, during=None):
+    def test_rescan_discards_in_flight_audio_before_reopening_selected_endpoint(self):
         import threading
+
+        import numpy as np
+
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory() as tmp:
+                reading = threading.Event()
+                reconnected = threading.Event()
+                removed = False
+                observed = set()
+
+                def samples(frames):
+                    reading.set()
+                    reconnected.wait(3)
+                    # A blocked read can return after the same ID has reappeared.
+                    return np.full((frames, 2), 0.25 if fake_sc.closed else 0.75)
+
+                fake_sc = self._fake_soundcard({"A": samples, "B": self._silence})
+                selected, peer = fake_sc.all_speakers()
+                selected.name = peer.name = "USB"
+
+                def rescan():
+                    nonlocal removed
+                    if not reading.is_set():
+                        return [selected, peer]
+                    if not removed:
+                        removed = True
+                        return [selected, peer, selected] if ambiguous else [peer]
+                    reconnected.set()
+                    return [peer, selected]
+
+                def observe(data):
+                    observed.update(np.unique(data))
+                    return data
+
+                fake_sc.all_speakers = rescan
+                with patch.object(AudioPreprocessor, "process", side_effect=observe):
+                    _, events = self._run_loopback_recording(
+                        tmp, fake_sc, system_device_id="{A}", until=lambda: bool(observed)
+                    )
+                self.assertEqual(observed, {0.25})
+                self.assertEqual([name for name, _ in fake_sc.opened], ["A", "A"])
+                self.assertTrue(any("Selected output unavailable" in msg for msg in self._messages(events, "log")))
+
+    def _run_loopback_recording(self, tmp, fake_sc, until=None, system_device_id=None, during=None,
+                                capture_mode=CAPTURE_MODE_LOOPBACK):
+        import threading
+
+        # Keep NumPy's native modules loaded when patch.dict restores sys.modules between recordings.
+        import numpy  # noqa: F401
 
         config = EngineConfig(
             output_file=os.path.join(tmp, "out.txt"),
-            capture_mode=CAPTURE_MODE_LOOPBACK,
+            capture_mode=capture_mode,
             system_device_id=system_device_id,
             chunk_seconds=1.0,
             overlap_seconds=0.0,
@@ -690,6 +772,7 @@ class EngineConfigTests(unittest.TestCase):
         events = []
         engine.on_event(lambda event_type, payload: events.append((event_type, payload)))
         fake_sd = type(sys)("sounddevice")
+        fake_sd.InputStream = lambda **kwargs: nullcontext()  # Keep the mic open and quiet in mixed mode.
         fake_sd.check_input_settings = lambda **kwargs: None
         fake_sd.query_devices = lambda device: {"name": "Unplugged"}
         until = until or (lambda: not engine._raw_chunk_queue.empty())
@@ -734,6 +817,12 @@ class EngineConfigTests(unittest.TestCase):
         self.assertFalse(self._messages(events, "error"))
 
     def test_loopback_discards_paused_and_in_flight_reads_from_delayed_outputs(self):
+        self._check_delayed_outputs_across_pause(CAPTURE_MODE_LOOPBACK)
+
+    def test_mixed_capture_discards_paused_and_in_flight_system_audio(self):
+        self._check_delayed_outputs_across_pause(CAPTURE_MODE_MIXED)
+
+    def _check_delayed_outputs_across_pause(self, capture_mode):
         import threading
 
         import numpy as np
@@ -793,9 +882,15 @@ class EngineConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             AudioPreprocessor, "process", side_effect=keep_markers
         ), patch("transcriber_engine.LOOPBACK_MIX_WAIT_SECONDS", 10):
-            engine, events = self._run_loopback_recording(tmp, fake_sc, during=pause_and_resume)
+            engine, events = self._run_loopback_recording(
+                tmp, fake_sc, during=pause_and_resume, capture_mode=capture_mode
+            )
 
         self.assertFalse(self._messages(events, "error"))
+        if capture_mode == CAPTURE_MODE_MIXED:
+            logs = self._messages(events, "log")
+            self.assertTrue(any("microphone stream opened" in message for message in logs))
+            self.assertFalse(any("Mixed fallback" in message for message in logs))
         self.assertTrue(delayed.is_set() and paused.is_set())
         self.assertCountEqual([name for name, _ in fake_sc.opened], ["Speakers", "Headset"] * 2)
         chunk = engine._raw_chunk_queue.get_nowait()
@@ -943,8 +1038,9 @@ class EngineConfigTests(unittest.TestCase):
                 def __init__(self, path, device):
                     calls.append((path, device))
 
-                def generate(self, samples):
+                def generate(self, samples, *, language):
                     test_case.assertEqual(samples, [0.1, 0.2])
+                    test_case.assertEqual(language, "<|en|>")
                     return " hello "
 
             fake_module = type(sys)("openvino_genai")
@@ -1018,6 +1114,27 @@ class OpenVinoWrapperTests(unittest.TestCase):
         self.assertEqual(options["language"], "<|en|>")
         self.assertTrue(options["return_timestamps"])
         self.assertEqual([(s.text, s.start, s.end) for s in segments], [("Hello team.", 0.4, 2.0), ("Next item.", 2.5, 4.0)])
+
+    def test_retry_without_timestamps_preserves_language_and_explicit_auto_detection(self):
+        from transcriber_engine import OpenVinoWhisperModel
+
+        class Pipeline:
+            def __init__(self, path, device):
+                self.calls = []
+
+            def generate(self, samples, **kwargs):
+                self.calls.append(kwargs)
+                if "return_timestamps" in kwargs:
+                    raise RuntimeError("Timestamps unavailable")
+                return "hello"
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"openvino_genai": self.make_module(Pipeline)}):
+            model = OpenVinoWhisperModel(tmp, "GPU")
+            model.transcribe([0.1], language="fr")
+            model.transcribe([0.1], language=None)
+
+        self.assertEqual(model.pipeline.calls[1], {"language": "<|fr|>"})
+        self.assertEqual(model.pipeline.calls[3], {})
 
     def test_word_level_chunks_merge_into_sentences(self):
         from transcriber_engine import merge_timestamped_pieces
@@ -1166,7 +1283,9 @@ class TranscriptionBacklogTests(unittest.TestCase):
             engine.on_event(lambda event_type, payload: events.append((event_type, payload)))
             engine.store.add_transcript(1, 0.0, 1.0, "Recovered sentence.")
 
-            with patch.object(engine.writer, "refresh", side_effect=PermissionError("locked")):
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}), patch.object(
+                engine.writer, "refresh", side_effect=PermissionError("locked")
+            ):
                 recovery_path = engine._save_transcript_snapshot(final=True)
 
             with open(recovery_path, "r", encoding="utf-8") as handle:
@@ -1176,6 +1295,29 @@ class TranscriptionBacklogTests(unittest.TestCase):
         self.assertTrue(str(recovery_path).endswith(".recovery.txt"))
         self.assertIn("[00:00:00] Recovered sentence.", content)
         self.assertTrue(any(str(recovery_path) in message for message in messages))
+
+    def test_displaced_transcript_stops_replacing_and_reports_backup_and_recovery(self):
+        from win_transcript import TranscriptBackupError
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            engine = MeetingTranscriberEngine(EngineConfig(output_file=os.path.join(tmp, "meeting.txt")))
+            messages = []
+            engine.on_event(lambda event, data: messages.append(data["message"]) if event == "error" else None)
+            engine.store.add_transcript(1, 0.0, 1.0, "First sentence.")
+            with patch.object(engine.writer, "_write_atomic", side_effect=[
+                PermissionError("locked"), TranscriptBackupError("Original saved at retained.bak")
+            ]) as write:
+                for _ in range(3):
+                    engine._save_transcript_snapshot()
+                self.assertEqual(write.call_count, 2)
+            self.assertEqual(len(messages), 2)
+            self.assertIn("retained.bak", messages[-1])
+            engine.store.add_transcript(2, 1.0, 2.0, "Later sentence.")
+            recovery = engine._save_transcript_snapshot(final=True)
+            self.assertNotEqual(recovery, engine.writer.path)
+            self.assertIn("Later sentence.", recovery.read_text())
+            self.assertIn(str(recovery), messages[-1])
+            self.assertIn("retained.bak", messages[-1])
 
 
 class BoundedStopTests(unittest.TestCase):

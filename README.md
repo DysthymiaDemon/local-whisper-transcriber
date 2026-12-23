@@ -13,7 +13,7 @@ It is built for managed corporate Windows 11 laptops:
 
 You need Python 3.13 (64-bit). On a managed laptop, install it from the company software portal.
 
-1. Copy `Open Offline Meeting Transcriber.pyw` to a folder of your choice. If you received the file from someone else rather than from this repository, check it first (see [Checking the launcher](#checking-the-launcher)).
+1. Copy `Open Offline Meeting Transcriber.pyw` to a private folder that only you or IT can modify. If you received the file from someone else, [check the launcher](#checking-the-launcher) before opening it.
 2. Double-click it. The launcher starts Python in isolated mode and installs under `%LOCALAPPDATA%\OfflineMeetingTranscriber`. For older installations, see [Upgrading an existing install](#upgrading-an-existing-install).
 3. Review **Choose a speech model**. Setup checks this PC locally and preselects a **Recommended** model. You can select another compatible option. If Hugging Face is blocked, select **Whisper Large V3 Turbo** or **Whisper Small English** from **OpenAI**.
 4. Click **Install**. Setup downloads the required packages and selected model, then converts OpenAI models locally. The CPU slider starts at **Light** (25%). Drag it to **Medium** (50%), **High** (75%) or **Ultra** (100%). Ultra removes the setup limit. Actual CPU use depends on the work in progress.
@@ -80,6 +80,8 @@ On a Radeon PC with Vulkan and at least 8 GB of RAM, setup recommends an AMD GPU
 
 Choose **Whisper Large V3 Turbo · AMD GPU** for multilingual meetings or **Whisper Small English · AMD GPU** for faster English transcription. Allow 6 GB or 2.5 GB of free space respectively during setup. Both use one OpenAI checkpoint to prepare two local models. Setup also fetches the [Whisper.net Vulkan runtime](https://www.nuget.org/packages/Whisper.net.Runtime.Vulkan/1.9.6) from NuGet. If NuGet is blocked, choose an OpenAI CPU option. Neither path requires Hugging Face model access.
 
+Each active AMD model needs temporary space on the drive containing `%LOCALAPPDATA%` for a private copy of the GPU files. Allow about 1.7 GB for Turbo or 550 MB for Small English. The app verifies and loads this copy, then removes it when the worker stops.
+
 The session header shows **AMD GPU (Vulkan)** after the model loads on the Radeon. If the GPU cannot start, stops responding or fails during transcription, the app switches to **CPU (fallback)** and retries the current audio locally. Stop and restart the model to try Vulkan again. For missing or changed GPU files, reopen setup and reinstall the AMD option. Set `LOCAL_WHISPER_FORCE_CPU=1` before launching to skip Vulkan.
 
 On a Ryzen 5 PRO 8540U with 32 GB RAM and a Radeon 740M, four minutes of synthetic English speech took 60.9 seconds on Vulkan and 115.5 seconds on CPU with Turbo. Small English took 21.6 and 33.0 seconds respectively. See the [benchmark and limitations](optional%20npu%20acceleration.md#radeon-740m-vulkan-benchmark-22-december-2026) and [app verification notes](docs/offline_setup.md#verification-notes). Other Radeon devices and long video calls remain untested.
@@ -127,7 +129,9 @@ py -3.13 -I "Open Offline Meeting Transcriber.pyw" --install-root "%CD%\OfflineM
 
 For a shared or untrusted folder, use the new default and follow the [offline model transfer instructions](docs/offline_setup.md#cpu-model-sources) if needed. Keep the previous runtime and executable files out of the new installation.
 
-Working installations keep their selected model and open offline. An existing install with an incomplete download opens the picker. Setup offers repair if it cannot verify a managed model. Changes to a model detected at load time require reopening the launcher.
+An existing installation keeps its selected model. If you installed inside OneDrive, the first launch after this update requires a one-time reinstall of Python packages. Setup leaves the old packages in place and ignores them, including packages previously moved out of OneDrive. For disconnected machines, use the [offline wheelhouse instructions](docs/offline_setup.md#2-build-a-wheelhouse-on-an-internet-connected-machine).
+
+The picker opens if a download is incomplete, model metadata is unreadable or an extra vocabulary file prevents loading. Reopen the launcher if the app reports changed model files. If two managed model folders point to the same location, separate them or choose a different model.
 
 To change models, close the app. Open Command Prompt in the folder containing the updated launcher and run the following command.
 
@@ -173,7 +177,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `0cf79cc6468b4fcf7387040401082aacca98fad1dd1c94c94338c39155023d76`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `09e35067d939c070d4a277a3e2a8e9ad2104ad89a21f08476106290bdec91738`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -204,7 +208,9 @@ Setup trusts the Windows certificate store through `truststore`. If downloads st
     transcripts\
 ```
 
-Python packages go to `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntime\site-packages` when the folder is inside OneDrive. Otherwise they go to `OfflineMeetingTranscriber\.runtime\site-packages`. Nothing is installed into the global Python.
+Python packages go to `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntimeV2\site-packages` when the installation is inside OneDrive. Otherwise they go to `OfflineMeetingTranscriber\.runtime\site-packages`. Nothing is installed into the global Python.
+
+On Windows, new transcripts are private to your account. Saving over an existing transcript preserves its access permissions. If the file is locked or the destination cannot enforce those permissions, look in the app log for the recovery path under `%LOCALAPPDATA%\MeetingScribe-Recovery-…\`. Move the recovery file to an approved location after saving.
 
 When something fails, check `error_log.txt`. It records the error and the file paths involved, but never transcript text.
 

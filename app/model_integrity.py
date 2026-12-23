@@ -16,6 +16,7 @@ from typing import Any
 
 MODEL_SOURCE_FILE = "MODEL_SOURCE.json"
 MODEL_MANIFEST_FILE = "model_manifest.json"
+MAX_MODEL_METADATA_BYTES = 1024 * 1024
 # Folder under <app root>/models -> the model setup downloads into it. Must match the ModelDownloadSpec entries
 # in bootstrap_launcher.py (a test keeps them in step).
 SETUP_MODEL_REPOS = {
@@ -49,13 +50,27 @@ class ModelIntegrityError(RuntimeError):
     """A setup-managed model folder no longer matches the approved file digests."""
 
 
+def read_model_metadata(path: Path, *, expected_sha256: str | None = None) -> dict[str, Any] | None:
+    """Read a small transferred JSON object, checking pinned bytes before decoding."""
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(MAX_MODEL_METADATA_BYTES + 1)
+        if len(data) > MAX_MODEL_METADATA_BYTES:
+            return None
+        if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256.lower():
+            return None
+        raw = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def read_model_source_details(folder: Path) -> tuple[str | None, str | None]:
     """(repo_id, revision) from the MODEL_SOURCE.json marker; revision is None for markers written before pinning."""
-    try:
-        raw = json.loads((Path(folder) / MODEL_SOURCE_FILE).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None, None
-    if not isinstance(raw, dict):
+    raw = read_model_metadata(Path(folder) / MODEL_SOURCE_FILE)
+    if raw is None:
         return None, None
     repo_id = raw.get("repo_id")
     revision = raw.get("revision")
@@ -128,18 +143,25 @@ def _same_folder(folder: Path, setup_folder: Path) -> bool:
 
 
 def managed_model_repo(folder: Path | str, app_root: Path | None = None) -> str | None:
-    """The repo id setup downloads into folder when it is a setup model folder under the app root, else None."""
+    """Identify a managed folder, rejecting aliases between distinct managed locations."""
     if app_root is None:
         from app_config import application_root
 
         app_root = application_root()
-    for name, repo_id in SETUP_MODEL_REPOS.items():
-        if _same_folder(Path(folder), Path(app_root) / "models" / name):
-            return repo_id
-    return None
+    # Keep the configured spelling. An earlier resolved match must never shadow
+    # a later literal name, even when both models allow the same backend.
+    models = Path(app_root) / "models"
+    matches = [name for name in SETUP_MODEL_REPOS if _same_folder(Path(folder), models / name)]
+    if len(matches) > 1:
+        raise ModelIntegrityError(
+            f"Conflicting model folders under {models}: {', '.join(matches)} point to the same location. "
+            "Use separate folders for these models or choose another model."
+        )
+    return SETUP_MODEL_REPOS[matches[0]] if matches else None
 
 
-def _check_backend(folder: Path, repo_id: str, entry: dict[str, Any], backend: str) -> None:
+def check_backend_inputs(folder: Path | None, repo_id: str, entry: dict[str, Any], backend: str) -> None:
+    """Check the files a loader can select. Staging (folder=None) copies only manifest entries."""
     if backend not in MODEL_BACKENDS.get(repo_id, ()):
         raise ModelIntegrityError(f"{repo_id} is not approved for {backend}. Choose a matching model folder.")
 
@@ -152,10 +174,11 @@ def _check_backend(folder: Path, repo_id: str, entry: dict[str, Any], backend: s
     else:
         required = set(FASTER_WHISPER_REQUIRED_MODEL_FILES)
         # Either vocabulary can be selected. Check every variant present in the folder.
-        required.update(name for name in FASTER_WHISPER_VOCABULARY_FILES if (folder / name).is_file())
+        if folder is not None:
+            required.update(name for name in FASTER_WHISPER_VOCABULARY_FILES if (folder / name).is_file())
         if not any(name in files for name in FASTER_WHISPER_VOCABULARY_FILES):
             raise ModelIntegrityError(f"No approved vocabulary for {repo_id}.")
-    if (folder / "preprocessor_config.json").is_file():
+    if folder is not None and (folder / "preprocessor_config.json").is_file():
         required.add("preprocessor_config.json")
     missing = required.difference(files)
     if missing:
@@ -191,10 +214,10 @@ def verify_managed_model(
             "setup will download the approved model again."
         )
     if backend is not None:
-        _check_backend(Path(folder), repo_id, entry, backend)
+        check_backend_inputs(Path(folder), repo_id, entry, backend)
     problems = verify_files(Path(folder), entry)
     if problems:
-        # Setup only reads the marker at launch, so drop it: a default folder without one is offered for repair.
+        # Setup skips full hashes on normal launch. A missing marker prompts repair.
         try:
             (Path(folder) / MODEL_SOURCE_FILE).unlink(missing_ok=True)
         except OSError:

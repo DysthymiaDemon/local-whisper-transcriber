@@ -137,10 +137,18 @@ class FileGuiTests(unittest.TestCase):
             {"name": "Headset", "hostapi": 1, "max_input_channels": 1},
         ]
         with patch.dict(sys.modules, {"sounddevice": sound}), patch.object(gui, "list_output_devices", return_value=[]):
-            for saved, expected in ((None, 1), (0, 0)):
-                with patch.object(gui, "INPUT_DEVICE", saved):
+            for saved, expected in ((None, 1), (0, 0), (99, 1)):
+                with self.subTest(saved=saved), patch.object(gui, "INPUT_DEVICE", saved):
                     self.window._load_devices()
                     self.assertEqual(self.window._read_config().input_device, expected)
+
+    def test_missing_saved_microphone_without_wasapi_default_uses_generic_input(self):
+        devices = [{"index": 0, "name": "Generic", "hostapi": "MME"}]
+        with patch.object(gui, "INPUT_DEVICE", 99), patch.object(
+            gui, "list_input_devices", return_value=devices
+        ), patch.object(gui, "list_output_devices", return_value=[]):
+            self.window._load_devices()
+        self.assertIsNone(self.window._read_config().input_device)
 
     def test_saved_microphone_is_restored(self):
         devices = [{"index": 3, "name": "Headset", "default_samplerate": 48000, "hostapi": "WASAPI"}]

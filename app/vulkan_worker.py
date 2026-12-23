@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from offline_guard import enforce_offline
-from vulkan_assets import LIBRARIES, verify_vulkan
+from vulkan_assets import LIBRARIES, stage_vulkan
 
 
 # ABI of the pinned NuGet build, see whisper.cpp v1.9.6 include/whisper.h.
@@ -68,12 +68,10 @@ def radeon_device(base, ggml):
 
 
 class Whisper:
-    def __init__(self, folder: Path, digest: str, threads: int):
-        if verify_vulkan(folder, {"vulkan_sha256": digest}):
-            raise RuntimeError("Vulkan files missing or changed. Reinstall GPU support in setup.")
+    def __init__(self, folder: Path, digest: str, threads: int, workspace: Path):
+        native = stage_vulkan(folder, digest, workspace)
         # Preload in dependency order. Search only System32 for external dependencies,
         # never the working directory, PATH or unverified files beside the model.
-        native = folder / "vulkan"
         self.libraries = {name: C.CDLL(str(native / name), winmode=0x800) for name in LIBRARIES}
         gpu, backend, self.adapter = radeon_device(
             self.libraries["ggml-base-whisper.dll"], self.libraries["ggml-whisper.dll"]
@@ -136,7 +134,7 @@ def main() -> int:
     pipe = sys.stdin.buffer
     try:
         request = json.loads(pipe.readline(65536))  # Parent attaches the job before sending this.
-        model = Whisper(Path(request["folder"]), request["digest"], request["threads"])
+        model = Whisper(Path(request["folder"]), request["digest"], request["threads"], Path(request["workspace"]))
         send(adapter=model.adapter)
         while line := pipe.readline(4096):
             header = json.loads(line)

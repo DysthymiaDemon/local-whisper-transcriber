@@ -20,6 +20,7 @@ import openai_models
 import vulkan_assets as assets
 import vulkan_model as runtime
 import vulkan_worker as worker
+import win_storage
 
 
 def hardware(ram=32, force=False, loader=True, adapter="AMD Radeon(TM) Graphics"):
@@ -123,15 +124,121 @@ class VulkanSetupTests(unittest.TestCase):
                 self.assertIn("missing: ggml.bin", problems)
                 self.assertIn("missing: whisper.dll", problems)
 
+
+class VulkanStagingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}))
+        self.workspace = self.root / "private"
+        self.workspace.mkdir(mode=0o700)
+        self.folder = self.root / "model"
+        self.source = self.folder / "vulkan"
+        self.source.mkdir(parents=True)
+        self.names = (*assets.LIBRARIES, "ggml.bin")
+        for name in self.names:
+            (self.source / name).write_bytes(name.encode())
+        digests = {name: hashlib.sha256(name.encode()).hexdigest() for name in self.names}
+        self.digest = digests.pop("ggml.bin")
+        self.enterContext(patch.dict(assets.LIBRARIES, digests))
+        self.load = self.enterContext(patch.object(ctypes, "CDLL"))
+
+    def start(self):
+        return worker.Whisper(self.folder, self.digest, 8, self.workspace)
+
     def test_worker_rejects_missing_files_before_native_load(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ctypes, "CDLL") as load:
-            with self.assertRaisesRegex(RuntimeError, "missing or changed"):
-                worker.Whisper(Path(tmp), "a" * 64, 8)
-            load.assert_not_called()
+        (self.source / "whisper.dll").unlink()
+        with self.assertRaisesRegex(RuntimeError, "missing or changed"):
+            self.start()
+        self.load.assert_not_called()
+
+    def test_native_calls_use_only_verified_copies_even_if_every_source_file_changes(self):
+        lib = Mock()
+        lib.whisper_log_set.side_effect = lambda callback, _: callback(1, b"using Vulkan0 backend", None)
+        observed = []
+
+        def load(path, *, winmode):
+            self.assertEqual(winmode, 0x800)
+            if not observed:
+                for name in self.names:
+                    (self.source / name).write_bytes(b"changed")
+            observed.append(Path(path))
+            return lib
+
+        self.load.side_effect = load
+        with patch.object(worker, "radeon_device", return_value=(0, b"Vulkan0", "Radeon")):
+            self.start()
+        observed.append(Path(lib.whisper_init_from_file_with_params.call_args.args[0].decode()))
+        self.assertEqual(observed, [self.workspace / "vulkan" / name for name in self.names])
+        self.assertEqual([p.read_bytes() for p in observed], [n.encode() for n in self.names])
+
+    def test_changed_copy_rejected_before_any_native_load(self):
+        copy = assets._copy_asset
+
+        def corrupt(src, dst, limit):
+            copy(src, dst, limit)
+            if dst.name == "ggml.bin":
+                dst.write_bytes(b"changed")
+
+        with patch.object(assets, "_copy_asset", corrupt), self.assertRaisesRegex(RuntimeError, "changed"):
+            self.start()
+        self.load.assert_not_called()
+
+    def test_workspace_cannot_be_reused_or_redirected(self):
+        (self.workspace / "vulkan").mkdir()
+        with self.assertRaises(FileExistsError):
+            self.start()
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.folder)}), self.assertRaisesRegex(RuntimeError, "Unsafe"):
+            self.start()
+        self.load.assert_not_called()
+
+    def test_linked_workspace_rejected(self):
+        link = self.root / "redirect"
+        try:
+            link.symlink_to(self.workspace, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        self.workspace = link
+        with self.assertRaisesRegex(RuntimeError, "Unsafe"):
+            self.start()
+        self.load.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Windows uses an ACL instead of Unix permission bits")
+    def test_shared_workspace_rejected(self):
+        self.workspace.chmod(0o770)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe"):
+            self.start()
+        self.load.assert_not_called()
+
+    def test_source_alias_and_oversized_file_rejected(self):
+        src = self.source / "whisper.dll"
+        (self.source / "alias").hardlink_to(src)
+        with self.assertRaisesRegex(RuntimeError, "Invalid Vulkan file"):
+            self.start()
+        self.load.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "Invalid Vulkan file"):
+            assets._copy_asset(self.source / "ggml.bin", self.workspace / "too-large", 1)
+        self.assertFalse((self.workspace / "too-large").exists())
+
+    def test_windows_volume_requires_local_disk_and_persistent_acls(self):
+        with patch.object(ctypes, "WinDLL", create=True) as library:
+            kernel = library.return_value
+            kernel.GetDriveTypeW.return_value = 4  # DRIVE_REMOTE
+            self.assertFalse(win_storage._local_acl_volume("drive"))
+            kernel.GetDriveTypeW.return_value = 3
+            kernel.GetVolumeInformationW.return_value = 1  # no ACL support
+            self.assertFalse(win_storage._local_acl_volume("drive"))
+
+            def acl_volume(*args):
+                ctypes.cast(args[5], ctypes.POINTER(ctypes.c_uint32))[0] = 0x8
+                return 1
+
+            kernel.GetVolumeInformationW.side_effect = acl_volume
+            self.assertTrue(win_storage._local_acl_volume("drive"))
 
 
 class VulkanRuntimeTests(unittest.TestCase):
     def setUp(self):
+        self.profile = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cpu = Mock()
         self.cpu.transcribe.return_value = (["CPU result"], None)
         self.factory = Mock(return_value=self.cpu)
@@ -140,7 +247,7 @@ class VulkanRuntimeTests(unittest.TestCase):
         self.proc.stdout = io.BytesIO(b'{"adapter":"AMD Radeon"}\n')
         self.close_job = Mock()
         for context in (
-            patch.dict(os.environ, {"LOCAL_WHISPER_FORCE_CPU": "0"}),
+            patch.dict(os.environ, {"LOCAL_WHISPER_FORCE_CPU": "0", "LOCALAPPDATA": str(self.profile)}),
             patch.object(runtime, "managed_model_repo", return_value=openai_models.TURBO.model_id),
             patch.object(runtime, "load_model_manifest", return_value=setup.load_model_manifest(ROOT)),
             patch.object(runtime.subprocess, "CREATE_NO_WINDOW", 0, create=True),
@@ -173,6 +280,23 @@ class VulkanRuntimeTests(unittest.TestCase):
         self.assertIn("changed", self.make().fallback_reason)
         self.factory.assert_called_once()
         self.close_job.assert_called_with(42)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_no_private_profile_falls_back_before_sending_worker_setup(self):
+        with patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            self.assertIn("private local profile", self.make().fallback_reason)
+        self.factory.assert_called_once()
+        self.close_job.assert_called_with(42)
+
+    def test_parent_removes_private_files_after_stopping_worker(self):
+        model = self.make()
+        workspace = Path(json.loads(self.proc.stdin.getvalue())["workspace"])
+        self.assertEqual(workspace.parent, self.profile)
+        (workspace / "locked.dll").write_bytes(b"fixture")
+        self.proc.wait.side_effect = lambda **kwargs: self.assertTrue(workspace.is_dir())
+        model.close()
+        self.proc.wait.assert_called_once()
+        self.assertFalse(workspace.exists())
 
     def test_timestamps_language_and_silent_warmup(self):
         row = {"text": "hello", "start": 0.25, "end": 1.5, "no_speech_prob": 0.0}

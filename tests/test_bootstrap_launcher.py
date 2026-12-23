@@ -1,5 +1,6 @@
 import io
 import ctypes
+import hashlib
 import json
 import os
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import time
 import types
 import unittest
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,7 +38,6 @@ from bootstrap_launcher import (
     is_onedrive_path,
     local_package_dir,
     local_runtime_dir,
-    migrate_legacy_onedrive_runtime,
     missing_imports,
     missing_model_setup_message,
     missing_runtime_imports,
@@ -188,6 +188,41 @@ class ModelDigestTests(unittest.TestCase):
             self.assertEqual((target / "previous").read_text(), "preserved")
             self.assertFalse((target / "model.bin").exists())
 
+    def test_alternate_vocabulary_triggers_repair_instead_of_model_reuse(self):
+        setup = bootstrap_launcher_module
+        spec = DEFAULT_MODEL_DOWNLOADS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / spec.target_subdir
+            write_fake_faster_whisper(target)
+            entry = setup.model_manifest_entry(spec.repo_id)
+            entry["files"] = {name: hashlib.sha256(b"model").hexdigest() for name in entry["files"]}
+            extra = target / "vocabulary.txt"
+            extra.write_bytes(b"unapproved")
+
+            def fake_download(**kwargs):
+                write_fake_faster_whisper(kwargs["local_dir"])
+                return kwargs["local_dir"]
+
+            with (
+                patch.object(setup.model_integrity, "load_model_manifest", return_value={spec.repo_id: entry}),
+                patch.object(setup, "verify_model_digests", REAL_VERIFY_MODEL_DIGESTS),
+                patch.object(setup, "fetch_model_repo_size", return_value=None),
+            ):
+                for revision in ("", entry["revision"]):
+                    write_model_source(target, spec.repo_id, revision)
+                    self.assertTrue(model_needs_upgrade(root, spec))
+                    self.assertFalse(setup.reusable_model(root, spec))
+                    self.assertEqual(setup.read_model_source_details(target)[1], revision or None)
+                self.assertEqual(download_default_models(root, lambda _: None, fake_download), [spec.name])
+                self.assertFalse(extra.exists())
+                self.assertFalse(model_needs_upgrade(root, spec))
+                self.assertTrue(setup.reusable_model(root, spec))
+                self.assertEqual(
+                    setup.model_integrity.verify_managed_model(target, app_root=root, backend="ctranslate2"),
+                    spec.repo_id,
+                )
+
     def test_verified_download_records_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -315,11 +350,17 @@ class RequirementLockTests(unittest.TestCase):
 @contextmanager
 def intel_backend():
     """Select the Intel OpenVINO backend for this setup run, as run_bootstrap does on an Intel laptop."""
-    bootstrap_launcher_module.set_install_backend(bootstrap_launcher_module.INTEL_OPENVINO_BACKEND)
+    setup = bootstrap_launcher_module
+    # Pin the same synthetic configuration written by the OpenVINO test fixtures.
+    manifest = setup.load_model_manifest()
+    config = json.dumps(setup.OPENVINO_MODEL_CONFIG_SIGNATURE).encode()
+    manifest[setup.OPENVINO_MODEL_DOWNLOADS[0].repo_id]["files"]["config.json"] = hashlib.sha256(config).hexdigest()
+    setup.set_install_backend(setup.INTEL_OPENVINO_BACKEND)
     try:
-        yield
+        with patch.object(setup, "load_model_manifest", return_value=manifest):
+            yield
     finally:
-        bootstrap_launcher_module.set_install_backend(None)
+        setup.set_install_backend(None)
 
 
 def write_complete_openvino_ir(folder: Path, content: str = "model") -> None:
@@ -487,6 +528,60 @@ class DefaultBackendTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(bootstrap_launcher_module.set_install_backend, None)
 
+    def test_unreadable_transfer_reaches_picker_on_launch_and_explicit_setup(self):
+        setup = bootstrap_launcher_module
+
+        class PickerReached(Exception):
+            pass
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            intel_backend(),
+            patch.object(setup, "runtime_root", return_value=Path(tmp)),
+            patch.object(setup, "create_startup_splash", return_value=(None, None)),
+            patch.object(setup, "missing_runtime_imports", return_value=[]),
+            patch.object(setup, "detect_windows_gpu_names", return_value=["Intel Iris Xe"]),
+            patch.object(setup.model_picker, "recommendation", side_effect=PickerReached) as picker,
+            patch.object(setup, "launch_gui", return_value=0) as launch,
+        ):
+            root = Path(tmp)
+            ensure_portable_layout(root)
+            (root / SETUP_MARKER).touch()
+            spec = setup.OPENVINO_MODEL_DOWNLOADS[0]
+            target = root / spec.target_subdir
+            write_turbo_openvino(target)
+            write_model_source(target, spec.repo_id, setup.model_manifest_entry(spec.repo_id)["revision"])
+            self.assertEqual(setup.run_bootstrap(), 0)
+            launch.assert_called_once()
+
+            # Skip an unreadable inactive candidate and offer the next intact transfer.
+            alternate = root / setup.TURBO_BACKEND.model_downloads[0].target_subdir
+            write_fake_faster_whisper(alternate)
+            (alternate / setup.MODEL_SOURCE_FILE).write_bytes(b"\xff")
+            cpu = DEFAULT_MODEL_DOWNLOADS[0]
+            write_fake_faster_whisper(root / cpu.target_subdir)
+            write_model_source(root / cpu.target_subdir, cpu.repo_id, setup.model_manifest_entry(cpu.repo_id)["revision"])
+            for name in (setup.MODEL_SOURCE_FILE, "config.json"):
+                path = target / name
+                valid = path.read_bytes()
+                path.write_bytes(b"\xff")
+                for explicit in (False, True):
+                    with self.subTest(file=name, explicit=explicit), self.assertRaises(PickerReached):
+                        setup.run_bootstrap(show_setup=explicit)
+                    self.assertEqual(picker.call_args.args[1], setup.CPU_BACKEND.key)
+                path.write_bytes(valid)
+            launch.assert_called_once()
+
+    def test_openvino_config_digest_is_checked_before_json_parsing(self):
+        setup = bootstrap_launcher_module
+        with tempfile.TemporaryDirectory() as tmp, intel_backend():
+            folder = Path(tmp)
+            write_turbo_openvino(folder)
+            config = folder / "config.json"
+            config.write_bytes(config.read_bytes() + b" ")
+            with patch.object(json, "loads", side_effect=AssertionError("unapproved JSON was parsed")):
+                self.assertFalse(setup._openvino_model_matches_expected(folder))
+
     def test_intel_gpu_is_default_and_others_stay_on_cpu(self):
         choose = bootstrap_launcher_module.choose_default_backend
         none = bootstrap_launcher_module.CPU_BACKEND
@@ -552,6 +647,25 @@ class DefaultBackendTests(unittest.TestCase):
 
 
 class InstallerNetworkTests(unittest.TestCase):
+    def test_import_probe_ignores_working_directory_and_pythonpath(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "private install"
+            packages = local_package_dir(root)
+            # The isolated interpreter may have no system copy of packaging.
+            (packages / "packaging").mkdir(parents=True)
+            (packages / "packaging" / "__init__.py").touch()
+            (packages / "packaging" / "version.py").write_text("Version = InvalidVersion = None\n")
+            (packages / "probe_private.py").touch()
+            bootstrap_launcher_module.write_package_python_marker(root)
+
+            inherited = Path(tmp) / "inherited"
+            inherited.mkdir()
+            (inherited / "probe_inherited.py").touch()
+            (Path(tmp) / "probe_neighbor.py").touch()
+            required = {"installed": "probe_private", "neighbor": "probe_neighbor", "inherited": "probe_inherited"}
+            with chdir(tmp), patch.dict(os.environ, {"PYTHONPATH": str(inherited)}):
+                self.assertEqual(missing_runtime_imports(root, required), ["neighbor", "inherited"])
+
     def test_crashed_import_probe_reports_everything_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -937,57 +1051,116 @@ class BootstrapLauncherTests(unittest.TestCase):
                 packages = local_package_dir(root)
 
             self.assertTrue(is_onedrive_path(root))
-            self.assertEqual(runtime, local_app_data / "OfflineMeetingTranscriberRuntime")
+            self.assertEqual(runtime, local_app_data / "OfflineMeetingTranscriberRuntimeV2")
             self.assertEqual(packages, runtime / "site-packages")
 
-    def test_onedrive_install_migrates_existing_runtime_once(self):
+    def test_onedrive_ignores_synced_and_previously_migrated_packages_before_probe(self):
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base / "OneDrive - Company" / "First"
+                local = base / "LocalAppData"
+                legacy = local / "OfflineMeetingTranscriberRuntime" if migrated else root / ".runtime"
+                (legacy / "site-packages").mkdir(parents=True)
+                marker = legacy / bootstrap_launcher_module.PACKAGE_PYTHON_FILE
+                marker.write_text(bootstrap_launcher_module.current_package_python(), encoding="utf-8")
+                passed = subprocess.CompletedProcess([], 0, "[]")
+                with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}), patch(
+                    "bootstrap_launcher.subprocess.run", return_value=passed
+                ) as probe:
+                    for install in (root, root.parent / "Second"):
+                        ensure_portable_layout(install)
+                        self.assertEqual(missing_runtime_imports(install, {"json": "json"}), ["json"])
+                        self.assertFalse(local_package_dir(install).exists())
+                    probe.assert_not_called()
+                    self.assertTrue(marker.exists())
+
+    def test_onedrive_second_install_reuses_only_the_new_private_packages(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            first = Path(tmp) / "OneDrive" / "First"
+            second = first.parent / "Second"
+            legacy = second / ".runtime" / "site-packages" / "legacy.txt"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("legacy", encoding="utf-8")
+            ensure_portable_layout(first)
+            packages = local_package_dir(first)
+            packages.mkdir()
+            bootstrap_launcher_module.write_package_python_marker(first)
+            ensure_portable_layout(second)
+            with patch("bootstrap_launcher.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "[]")) as probe:
+                self.assertEqual(missing_runtime_imports(second, {"json": "json"}), [])
+            self.assertEqual(probe.call_args.args[0][-1], str(packages))
+            self.assertTrue(legacy.exists())
+            self.assertFalse((packages / "legacy.txt").exists())
+
+    def test_onedrive_runtime_override_must_be_outside_synced_install(self):
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            onedrive = base / "OneDrive - Company"
-            root = onedrive / "OfflineMeetingTranscriber"
-            local_app_data = base / "LocalAppData"
-            legacy_runtime = root / ".runtime"
-            legacy_runtime.mkdir(parents=True)
-            (legacy_runtime / "marker.txt").write_text("keep", encoding="utf-8")
-            local_app_data.mkdir()
+            root = Path(tmp) / "OneDrive" / "App"
+            private = Path(tmp) / "Private"
+            with patch.dict(os.environ, {"LOCAL_WHISPER_RUNTIME_ROOT": str(private)}):
+                self.assertEqual(local_runtime_dir(root), (Path(tmp) / "PrivateV2").resolve())
+                self.assertEqual(local_runtime_dir(Path(tmp) / "Local"), private.resolve())
+            for synced in (root / ".runtime", root.parent / "Other" / ".runtime"):
+                with patch.dict(os.environ, {"LOCAL_WHISPER_RUNTIME_ROOT": str(synced)}):
+                    with self.assertRaisesRegex(ValueError, "OneDrive"):
+                        local_runtime_dir(root)
 
-            with patch.dict(
-                os.environ,
-                {"OneDriveCommercial": str(onedrive), "LOCALAPPDATA": str(local_app_data)},
-                clear=False,
-            ):
-                migrated = migrate_legacy_onedrive_runtime(root)
+    def test_onedrive_retained_overrides_ignore_previously_migrated_packages(self):
+        setup = bootstrap_launcher_module
+        for variable in (setup.RUNTIME_ENV, setup.RUNTIME_APP_FOLDER_ENV):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                root = base / "OneDrive" / "App"
+                local = base / "LocalAppData"
+                old = local / "Custom"
+                new = local / "CustomV2"
+                (old / "site-packages").mkdir(parents=True)
+                marker = old / setup.PACKAGE_PYTHON_FILE
+                marker.write_text(setup.current_package_python(), encoding="utf-8")
+                env = {"LOCALAPPDATA": str(local), setup.RUNTIME_ENV: "", setup.RUNTIME_APP_FOLDER_ENV: "Custom"}
+                if variable == setup.RUNTIME_ENV:
+                    env.update({setup.RUNTIME_ENV: str(old), setup.RUNTIME_APP_FOLDER_ENV: "Unused"})
+                with patch.dict(os.environ, env), patch(
+                    "bootstrap_launcher.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "[]")
+                ) as probe:
+                    ensure_portable_layout(root)
+                    self.assertEqual(missing_runtime_imports(root, {"json": "json"}), ["json"])
+                    probe.assert_not_called()
+                    self.assertEqual(local_runtime_dir(root), new)
+                    self.assertTrue(marker.exists())
+                    (new / "site-packages").mkdir()
+                    setup.write_package_python_marker(root)
+                    self.assertEqual(missing_runtime_imports(root, {"json": "json"}), [])
+                    self.assertEqual(probe.call_args.args[0][-1], str(new / "site-packages"))
 
-            expected = local_app_data / "OfflineMeetingTranscriberRuntime"
-            self.assertEqual(migrated, expected)
-            self.assertFalse(legacy_runtime.exists())
-            self.assertEqual((expected / "marker.txt").read_text(encoding="utf-8"), "keep")
+    def test_onedrive_rejects_runtime_or_packages_redirected_into_previous_tree(self):
+        marker = bootstrap_launcher_module.PACKAGE_PYTHON_FILE
+        for part in ("", "site-packages", marker):
+            with self.subTest(part=part), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                root = base / "OneDrive" / "App"
+                old = base / "Custom"
+                new = base / "CustomV2"
+                (old / "site-packages").mkdir(parents=True)
+                (old / marker).touch()
+                (new / part).parent.mkdir(exist_ok=True)
+                try:
+                    (new / part).symlink_to(old / part, target_is_directory=part != marker)
+                except OSError as exc:
+                    self.skipTest(str(exc))
+                with patch.dict(os.environ, {"LOCAL_WHISPER_RUNTIME_ROOT": str(old)}):
+                    with self.assertRaisesRegex(ValueError, "OneDrive"):
+                        local_package_dir(root)
 
-    def test_onedrive_install_moves_legacy_runtime_as_backup_when_target_exists(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            onedrive = base / "OneDrive - Company"
-            root = onedrive / "OfflineMeetingTranscriber"
-            local_app_data = base / "LocalAppData"
-            legacy_runtime = root / ".runtime"
-            target_runtime = local_app_data / "OfflineMeetingTranscriberRuntime"
-            legacy_runtime.mkdir(parents=True)
-            target_runtime.mkdir(parents=True)
-            (legacy_runtime / "legacy.txt").write_text("keep legacy", encoding="utf-8")
-            (target_runtime / "current.txt").write_text("keep current", encoding="utf-8")
-
-            with patch.dict(
-                os.environ,
-                {"OneDriveCommercial": str(onedrive), "LOCALAPPDATA": str(local_app_data)},
-                clear=False,
-            ):
-                migrated = migrate_legacy_onedrive_runtime(root)
-
-            expected_backup = target_runtime / "legacy-runtime"
-            self.assertEqual(migrated, expected_backup)
-            self.assertFalse(legacy_runtime.exists())
-            self.assertEqual((target_runtime / "current.txt").read_text(encoding="utf-8"), "keep current")
-            self.assertEqual((expected_backup / "legacy.txt").read_text(encoding="utf-8"), "keep legacy")
+    def test_onedrive_rejects_ambiguous_or_nested_runtime_overrides(self):
+        setup = bootstrap_launcher_module
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            root = Path(tmp) / "OneDrive" / "App"
+            old = Path(tmp) / "OfflineMeetingTranscriberRuntime"
+            for path, name in (("relative", "Custom"), (str(old / "child"), "Custom"), ("", "../Custom")):
+                env = {setup.RUNTIME_ENV: path, setup.RUNTIME_APP_FOLDER_ENV: name}
+                with self.subTest(env=env), patch.dict(os.environ, env), self.assertRaisesRegex(ValueError, "OneDrive"):
+                    local_runtime_dir(root)
 
     def test_missing_runtime_imports_requires_local_package_dir(self):
         with tempfile.TemporaryDirectory() as tmp:

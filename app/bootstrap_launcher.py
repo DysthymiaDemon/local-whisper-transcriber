@@ -489,6 +489,14 @@ def backend_active() -> bool:
     return active_backend() is not CPU_BACKEND
 
 
+def _config_selects_repo(root: Path, repo_id: str) -> bool:
+    folder = _configured_model_dir(root)
+    try:
+        return folder is not None and model_integrity.managed_model_repo(folder, root) == repo_id
+    except model_integrity.ModelIntegrityError:
+        return False  # The picker can still switch away from a conflicting folder.
+
+
 def config_uses_backend(root: Path, backend: SpeechBackend) -> bool:
     if not backend.config_overrides:
         return False
@@ -498,7 +506,7 @@ def config_uses_backend(root: Path, backend: SpeechBackend) -> bool:
         return False
     device = str(raw.get("device", "")) if isinstance(raw, dict) else ""
     return (device.lower() == str(backend.config_overrides.get("device", "")).lower()
-            and _configured_model_dir(root) == (root / backend.model_downloads[0].target_subdir).resolve())
+            and _config_selects_repo(root, backend.model_downloads[0].repo_id))
 
 
 def config_uses_default_cpu_model(root: Path) -> bool:
@@ -509,7 +517,7 @@ def config_uses_default_cpu_model(root: Path) -> bool:
         return False
     if not isinstance(raw, dict) or str(raw.get("device", "cpu")).lower() != "cpu":
         return False
-    return _configured_model_dir(root) == (root / "models" / "faster-whisper").resolve()
+    return _config_selects_repo(root, DEFAULT_MODEL_DOWNLOADS[0].repo_id)
 
 
 def runtime_required_imports() -> dict[str, str]:
@@ -1132,15 +1140,31 @@ def is_onedrive_path(path: Path) -> bool:
 
 def local_runtime_dir(root: Path) -> Path:
     configured = os.environ.get(RUNTIME_ENV)
-    if configured:
-        return Path(configured).expanduser().resolve()
-    runtime_folder_name = os.environ.get(RUNTIME_APP_FOLDER_ENV, RUNTIME_APP_FOLDER_NAME)
-    if is_onedrive_path(root):
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            return (Path(local_app_data) / runtime_folder_name).resolve()
-        return (Path.home() / "AppData" / "Local" / runtime_folder_name).resolve()
-    return root / RUNTIME_DIR
+    if not is_onedrive_path(root):
+        return Path(configured).expanduser().resolve() if configured else root / RUNTIME_DIR
+
+    # Previous releases could move the entire synced .runtime into either
+    # the default or an overridden location, including its Python marker.
+    # Use a sibling so no files from that tree become importable.
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    folder = os.environ.get(RUNTIME_APP_FOLDER_ENV, RUNTIME_APP_FOLDER_NAME)
+    error = "Choose a private runtime folder outside OneDrive and the previous runtime."
+    if not configured and (not folder or Path(folder).name != folder):
+        raise ValueError(error)
+    previous = Path(configured).expanduser() if configured else local / folder
+    if (not previous.is_absolute() or previous.drive.startswith("\\\\")
+            or not previous.name or ".." in previous.parts or is_onedrive_path(previous)):
+        raise ValueError(error)
+    sibling = previous.with_name(previous.name + "V2")
+    for path in (sibling, sibling / PACKAGE_DIR, sibling / PACKAGE_PYTHON_FILE):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(error)
+    runtime = sibling.resolve()
+    if (runtime.is_relative_to(root.resolve()) or is_onedrive_path(runtime)
+            or runtime.is_relative_to(previous.resolve())
+            or runtime.is_relative_to((local / RUNTIME_APP_FOLDER_NAME).resolve())):
+        raise ValueError(error)
+    return runtime
 
 
 def local_package_dir(root: Path) -> Path:
@@ -1172,25 +1196,6 @@ def discard_packages_from_other_python(root: Path) -> bool:
         return False
     shutil.rmtree(package_dir, ignore_errors=True)
     return True
-
-
-def migrate_legacy_onedrive_runtime(root: Path) -> Path | None:
-    legacy_runtime = root / RUNTIME_DIR
-    target_runtime = local_runtime_dir(root)
-    if not is_onedrive_path(root) or target_runtime == legacy_runtime or not legacy_runtime.exists():
-        return None
-    if not target_runtime.exists():
-        target_runtime.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(legacy_runtime), str(target_runtime))
-        return target_runtime
-
-    backup = target_runtime / "legacy-runtime"
-    suffix = 1
-    while backup.exists():
-        suffix += 1
-        backup = target_runtime / f"legacy-runtime-{suffix}"
-    shutil.move(str(legacy_runtime), str(backup))
-    return backup
 
 
 def app_source_dir(root: Path | None = None) -> Path:
@@ -1361,12 +1366,13 @@ def remove_unwanted_packages(package_dir: Path) -> list[str]:
 
 
 def ensure_portable_layout(root: Path, template_root: Path | None = None) -> Path:
-    migrate_legacy_onedrive_runtime(root)
     local_runtime_dir(root).mkdir(parents=True, exist_ok=True)
     remove_unwanted_packages(local_package_dir(root))
     models = root / "models"
     for name in active_model_dirs():
         model_dir = models / name
+        if not _distinct_model_location(root, name):
+            continue
         model_dir.mkdir(parents=True, exist_ok=True)
         guide = model_dir / "README_MODEL_FILES.txt"
         if not guide.exists():
@@ -1410,18 +1416,28 @@ def ensure_portable_layout(root: Path, template_root: Path | None = None) -> Pat
     return config_path
 
 
+def _distinct_model_location(root: Path, name: str) -> bool:
+    try:
+        return model_integrity.managed_model_repo(root / "models" / name, root) == model_integrity.SETUP_MODEL_REPOS[name]
+    except model_integrity.ModelIntegrityError:
+        return False  # Skip conflicting candidates when inspecting other models.
+
+
 def _model_folder_ready(root: Path, name: str) -> bool:
-    return _model_folder_ready_at(root / "models" / name, name)
+    return _distinct_model_location(root, name) and _model_folder_ready_at(root / "models" / name, name)
 
 
 def _openvino_model_matches_expected(folder: Path) -> bool:
     if not all((folder / filename).is_file() for filename in OPENVINO_REQUIRED_MODEL_FILES):
         return False
     try:
-        raw = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        digest = model_manifest_entry(OPENVINO_MODEL_DOWNLOADS[0].repo_id)["files"].get("config.json")
+    except (OSError, ValueError, RuntimeError):
         return False
-    if not isinstance(raw, dict):
+    if not isinstance(digest, str):
+        return False
+    raw = model_integrity.read_model_metadata(folder / "config.json", expected_sha256=digest)
+    if raw is None:
         return False
     return all(raw.get(key) == expected for key, expected in OPENVINO_MODEL_CONFIG_SIGNATURE.items())
 
@@ -1452,10 +1468,22 @@ def verify_model_digests(folder: Path, repo_id: str) -> list[str]:
     return model_integrity.verify_files(folder, model_manifest_entry(repo_id))
 
 
-def verify_install_files(folder: Path, spec: ModelDownloadSpec) -> list[str]:
-    problems = verify_model_digests(folder, spec.repo_id)
+def _backend_input_problems(folder: Path | None, spec: ModelDownloadSpec, entry: dict[str, Any]) -> list[str]:
+    backend = "openvino" if spec.name == "openvino-whisper" else "ctranslate2"
+    try:
+        model_integrity.check_backend_inputs(folder, spec.repo_id, entry, "vulkan" if spec.vulkan else backend)
+    except model_integrity.ModelIntegrityError as exc:
+        return [str(exc)]
+    return []
+
+
+def verify_install_files(folder: Path, spec: ModelDownloadSpec, *, staging: bool = False) -> list[str]:
+    entry = model_manifest_entry(spec.repo_id)
+    problems = _backend_input_problems(None if staging else folder, spec, entry)
+    if not problems:
+        problems = verify_model_digests(folder, spec.repo_id)
     if spec.vulkan and not problems:
-        return vulkan_assets.verify_vulkan(folder, model_manifest_entry(spec.repo_id))
+        return vulkan_assets.verify_vulkan(folder, entry)
     return problems
 
 
@@ -1468,7 +1496,7 @@ def _configured_model_dir(root: Path) -> Path | None:
     if not isinstance(value, str) or not value:
         return None
     path = Path(value)
-    return (path if path.is_absolute() else root / path).resolve()
+    return path if path.is_absolute() else root / path
 
 
 def model_needs_upgrade(root: Path, spec: ModelDownloadSpec) -> bool:
@@ -1479,17 +1507,26 @@ def model_needs_upgrade(root: Path, spec: ModelDownloadSpec) -> bool:
     such a folder (TM-004), so it is repaired, never kept. Only the default folder is ever replaced; a custom model
     path in config.json is left alone.
     """
-    target = (root / spec.target_subdir).resolve()
-    if _configured_model_dir(root) not in (None, target):
-        return False
+    target = root / spec.target_subdir
+    configured = _configured_model_dir(root)
+    try:
+        if configured is not None and model_integrity.managed_model_repo(configured, root) != spec.repo_id:
+            return False
+        expected = model_integrity.managed_model_repo(target, root)
+    except model_integrity.ModelIntegrityError:
+        return True
     if not _model_folder_ready_at(target, spec.name):
         return False
     repo_id, revision = read_model_source_details(target)
     # Same location-based rule the engine applies before loading: the folder decides the model, not the marker.
-    if repo_id is None or repo_id != model_integrity.managed_model_repo(target, root):
+    if repo_id is None or repo_id != expected:
         # Older default CPU model, or a marker removed or changed after setup: setup cannot vouch for these files.
         return True
-    approved = model_manifest_entry(spec.repo_id)["revision"]
+    entry = model_manifest_entry(spec.repo_id)
+    # An extra loader input can make an otherwise unchanged model unusable.
+    if _backend_input_problems(target, spec, entry):
+        return True
+    approved = entry["revision"]
     if revision == approved:
         return False
     # Marker written before revisions were pinned: check the files once and record the revision if they match.
@@ -1830,7 +1867,13 @@ def _copy_approved_files(staging: Path, target: Path, names: Iterable[str]) -> N
         shutil.copyfile(source, target / name)
 
 
+def _check_model_target(target: Path, spec: ModelDownloadSpec) -> None:
+    if model_integrity.managed_model_repo(target, target.parent.parent) != spec.repo_id:
+        raise model_integrity.ModelIntegrityError(f"Unexpected installation folder for {spec.repo_id}: {target}")
+
+
 def copy_staged_model_to_target(staging: Path, target: Path, spec: ModelDownloadSpec) -> None:
+    _check_model_target(target, spec)
     entry = model_manifest_entry(spec.repo_id)
     rollback = model_rollback_path(target)
     if rollback.exists():
@@ -2061,6 +2104,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
     for index, spec in enumerate(model_downloads, start=1):
         checkpoint()
         target = root / spec.target_subdir
+        _check_model_target(target, spec)
         clear_stale_model_rollback(spec, target)
         target.mkdir(parents=True, exist_ok=True)
         base_progress = int(((index - 1) / total) * 100)
@@ -2114,7 +2158,7 @@ def download_default_models(root: Path, on_event, downloader: Callable[..., str]
         verify_downloaded_model(root, spec, staging, returned_path)
         check_detail = f"Checking {spec.repo_id} files against approved digests"
         on_event(PipProgressEvent("Verifying model", check_detail, end_progress, check_detail))
-        problems = verify_install_files(staging, spec)
+        problems = verify_install_files(staging, spec, staging=True)
         if problems:
             shutil.rmtree(staging, ignore_errors=True)
             raise RuntimeError(
@@ -2573,7 +2617,14 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         splash = None
         splash_status = None
 
-    current = configured_backend(root)
+    try:
+        current = configured_backend(root)
+    except model_integrity.ModelIntegrityError as exc:
+        from tkinter import messagebox
+
+        messagebox.showwarning("Model folder conflict", str(exc), parent=splash)
+        current = CPU_BACKEND
+        show_setup = True
     custom_model = current is None
     if custom_model:
         raw = json.loads((root / "config.json").read_text(encoding="utf-8"))

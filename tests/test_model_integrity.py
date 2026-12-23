@@ -88,6 +88,18 @@ class ManagedModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelIntegrityError, "no setup record"):
             verify_managed_model(self.model)
 
+    def test_invalid_or_oversize_marker_cannot_reach_inference(self):
+        write_model_source(self.model, CPU_REPO, REVISION)
+        marker = self.model / MODEL_SOURCE_FILE
+        oversized = marker.read_bytes() + b" " * model_integrity.MAX_MODEL_METADATA_BYTES
+        config = EngineConfig(whisper_model_dir=str(self.model))
+        for contents in (b"\xff", b"[" * 5000 + b"]" * 5000, oversized):
+            with self.subTest(size=len(contents)), patch.object(transcriber_engine, "_create_whisper_model") as load:
+                marker.write_bytes(contents)
+                with self.assertRaisesRegex(ModelIntegrityError, "no setup record"):
+                    load_whisper_model(config)
+                load.assert_not_called()
+
     def test_default_folder_with_unknown_model_marker_is_refused(self):
         write_model_source(self.model, "someone/else", REVISION)
         with self.assertRaisesRegex(ModelIntegrityError, "no setup record"):
@@ -138,20 +150,76 @@ class ManagedModelTests(unittest.TestCase):
         with self.assertRaises(ModelIntegrityError):
             verify_managed_model(self.model)
 
-    def junction_to(self, target: Path) -> Path:
-        """Replace the default CPU folder with a junction to target, as a writer to the models folder could."""
-        if os.name != "nt":
-            self.skipTest("Junctions need Windows.")
-        import _winapi
+    def link_folder(self, alias: Path, target: Path) -> None:
+        if os.name == "nt":
+            import _winapi
 
-        if not hasattr(_winapi, "CreateJunction"):
-            self.skipTest("Junctions need Windows.")
+            if not hasattr(_winapi, "CreateJunction"):
+                self.skipTest("Junctions are unavailable.")
+            _winapi.CreateJunction(str(target), str(alias))
+            self.addCleanup(alias.rmdir)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
+            self.addCleanup(alias.unlink)
+
+    def junction_to(self, target: Path) -> None:
+        """Replace the default CPU folder with a junction to target, as a writer to the models folder could."""
         for name in FILES:
             (self.model / name).unlink()
         self.model.rmdir()
-        _winapi.CreateJunction(str(target), str(self.model))
-        self.addCleanup(lambda: os.path.isdir(self.model) and os.rmdir(self.model))
-        return self.model
+        self.link_folder(self.model, target)
+
+    def test_compatible_managed_aliases_are_rejected_even_on_a_cache_hit(self):
+        write_model_source(self.model, CPU_REPO, REVISION)
+        config = EngineConfig(whisper_model_dir=str(self.model))
+        calls = []
+        with self.fake_whisper(calls):
+            load_whisper_model(config)
+            small = self.model.parent / "openai-small-en"
+            self.link_folder(small, self.model)
+            alias = self.root / "another-name"
+            self.link_folder(alias, self.model)
+            for folder in (small, self.model, alias):
+                with self.subTest(folder=folder), self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+                    load_whisper_model(EngineConfig(whisper_model_dir=str(folder)))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue((self.model / MODEL_SOURCE_FILE).exists())
+
+    def test_conflicting_model_selection_reaches_picker_without_replacing_the_target(self):
+        import bootstrap_launcher as setup
+
+        self.addCleanup(setup.set_install_backend, None)
+        small = self.model.parent / "openai-small-en"
+        write_model(small)
+        write_model_source(small, SETUP_MODEL_REPOS[small.name], REVISION)
+        self.junction_to(small)
+        config = self.root / "config.json"
+        setup.apply_backend_config(config, setup.CPU_BACKEND)
+        spec = setup.CPU_BACKEND.model_downloads[0]
+        with self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+            setup.configured_backend(self.root)
+        with self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+            verify_managed_model(small)
+        self.assertFalse(setup.config_uses_backend(self.root, setup.SMALL_BACKEND))
+        self.assertTrue(setup.model_needs_upgrade(self.root, spec))
+        self.assertFalse(setup.reusable_model(self.root, spec))
+        with self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+            setup.copy_staged_model_to_target(self.custom, self.model, spec)
+
+        with (
+            patch.object(setup, "runtime_root", return_value=self.root),
+            patch.object(setup, "create_startup_splash", return_value=(None, None)),
+            patch.object(setup, "missing_runtime_imports", return_value=[]),
+            patch.object(setup, "detect_windows_gpu_names", return_value=[]),
+            patch("tkinter.messagebox.showwarning") as warning,
+            patch.object(setup.model_picker, "recommendation", side_effect=RuntimeError("picker reached")),
+            self.assertRaisesRegex(RuntimeError, "picker reached"),
+        ):
+            setup.run_bootstrap()
+        self.assertIn("Conflicting", warning.call_args.args[1])
+        self.assertTrue(self.model.samefile(small))
+        self.assertFalse((small / "README_MODEL_FILES.txt").exists())
+        self.assertEqual(model_integrity.read_model_source_details(small), (SETUP_MODEL_REPOS[small.name], REVISION))
 
     def test_junction_at_default_folder_is_still_verified(self):
         outside = self.root / "elsewhere"
@@ -298,6 +366,22 @@ class ManagedModelTests(unittest.TestCase):
                 self.assertIsNone(cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
             with patch.object(Path, "is_junction", return_value=True):
                 self.assertIsNone(cache_dir(str(self.gpu_model), GPU_REPO, "GPU"))
+
+    def test_redirected_profile_parent_disables_openvino_cache(self):
+        shared = self.root / "shared"
+        (shared / "Local").mkdir(parents=True)
+        alias = self.root / "redirected"
+        self.link_folder(alias, shared)
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        config = EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU")
+        module = SimpleNamespace(WhisperPipeline=lambda path, device, **kwargs: kwargs)
+        with (
+            patch.dict(os.environ, {"LOCALAPPDATA": str(alias / "Local")}),
+            patch.dict(sys.modules, {"openvino_genai": module}),
+            patch("transcriber_engine.importlib.metadata.version", return_value="1"),
+        ):
+            self.assertNotIn("CACHE_DIR", load_whisper_model(config).pipeline)
+        self.assertEqual(list((shared / "Local").iterdir()), [])
 
     def test_openvino_cpu_fallback_keeps_the_verified_model(self):
         write_model_source(self.gpu_model, GPU_REPO, REVISION)

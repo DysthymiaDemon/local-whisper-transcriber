@@ -1,11 +1,14 @@
 """Pinned Windows x64 whisper.cpp assets. Only setup calls the downloader."""
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import zipfile
 from pathlib import Path
 
 from model_integrity import file_sha256, verify_files
+from win_storage import private_runtime_root
 
 PACKAGE_URL = ("https://api.nuget.org/v3-flatcontainer/whisper.net.runtime.vulkan/1.9.6/"
                "whisper.net.runtime.vulkan.1.9.6.nupkg")
@@ -45,3 +48,47 @@ def install_runtime(staging: Path, ca_bundle=None, *, checkpoint=lambda: None) -
 def verify_vulkan(folder: Path, entry: dict) -> list[str]:
     files = {**LIBRARIES, "ggml.bin": entry["vulkan_sha256"]}
     return verify_files(folder / "vulkan", {"files": files})
+
+
+def _copy_asset(source: Path, destination: Path, limit: int) -> None:
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+        raise RuntimeError(f"Invalid Vulkan file: {source.name}")
+    with source.open("rb") as src, destination.open("xb") as out:
+        if not os.path.samestat(info, os.fstat(src.fileno())):
+            raise RuntimeError(f"Vulkan file changed during startup: {source.name}")
+        remaining = info.st_size
+        while block := src.read(1024 * 1024):
+            remaining -= len(block)
+            if remaining < 0:
+                raise RuntimeError(f"Vulkan file grew during startup: {source.name}")
+            out.write(block)
+
+
+def stage_vulkan(folder: Path, digest: str, workspace: Path) -> Path:
+    """Verify the private copies used by both native loaders, independent of later source changes."""
+    if (workspace.parent != private_runtime_root() or workspace.resolve(strict=True) != workspace
+            or workspace.is_relative_to(folder.resolve()) or workspace.is_junction()):
+        raise RuntimeError("Unsafe Vulkan workspace.")
+    if os.name != "nt":
+        info = workspace.stat()
+        if info.st_mode & 0o077 or info.st_uid != os.getuid():
+            raise RuntimeError("Unsafe Vulkan workspace.")
+    # Never reuse a directory. Python 3.13 creates a protected, inheritable
+    # user/admin ACL for mode 0700 on Windows. Copy bytes only, never source ACLs.
+    native = workspace / "vulkan"
+    native.mkdir(mode=0o700)
+    source = folder / "vulkan"
+    error = "Vulkan files missing or changed. Reinstall GPU support in setup."
+    if not source.is_dir() or source.is_symlink() or source.is_junction():
+        raise RuntimeError(error)
+    try:
+        # The pinned package expands to under 128 MiB per DLL. Turbo is under 2 GiB.
+        for name in LIBRARIES:
+            _copy_asset(source / name, native / name, 128 * 1024**2)
+        _copy_asset(source / "ggml.bin", native / "ggml.bin", 2 * 1024**3)
+    except FileNotFoundError as exc:
+        raise RuntimeError(error) from exc
+    if verify_vulkan(workspace, {"vulkan_sha256": digest}):
+        raise RuntimeError(error)
+    return native

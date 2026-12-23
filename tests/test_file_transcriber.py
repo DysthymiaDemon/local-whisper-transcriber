@@ -242,8 +242,42 @@ class FileTranscriptionTests(unittest.TestCase):
                 audio_decode_worker.checked_input_path(raw)
         self.assertEqual(audio_decode_worker.checked_input_path(str(self.source)), self.source.resolve())
 
+    def test_near_silent_file_skips_inference_and_reports_progress(self):
+        import numpy as np
+
+        with patch("file_transcriber.DecodedAudio") as decoder, patch("file_transcriber.load_whisper_model") as load:
+            decoded = decoder.return_value.__enter__.return_value
+            decoded.duration = 1.0
+            decoded.samples.return_value = [np.full(16000, 0.000015, dtype=np.float32)]
+            model = SimpleNamespace(transcribe=Mock(wraps=self.fake_model().transcribe))
+            load.return_value = model
+            self.worker.run()
+        model.transcribe.assert_not_called()
+        self.assertIn(("log", {"message": "No speech detected in chunk 0"}), self.events)
+        self.assertIn(("file_progress", {"processed": 1.0, "total": 1.0}), self.events)
+        self.assertEqual(self.events[-1][1]["outcome"], "completed")
+        self.assertEqual(self.worker.output_path.read_text(), "")
+
+    def test_rejected_file_segments_log_no_speech_and_preserve_later_rows(self):
+        import numpy as np
+
+        rejected = [SimpleNamespace(text="noise", no_speech_prob=0.9), SimpleNamespace(text="guess", avg_logprob=-2)]
+        accepted = [SimpleNamespace(text="Meeting", start=2, end=3)]
+        with patch("file_transcriber.DecodedAudio") as decoder, patch("file_transcriber.load_whisper_model") as load:
+            decoded = decoder.return_value.__enter__.return_value
+            decoded.duration = 30.0
+            decoded.samples.return_value = [np.full(30 * 16000, 0.05, dtype=np.float32)]
+            load.return_value = SimpleNamespace(transcribe=Mock(side_effect=[(rejected, None), (accepted, None)]))
+            self.worker.run()
+        self.assertEqual(self.events[-1][1]["outcome"], "completed")
+        logs = [p["message"] for e, p in self.events if e == "log" and "No speech detected" in p["message"]]
+        self.assertEqual(logs, ["No speech detected in chunk 0"])
+        self.assertEqual(self.worker.output_path.read_text(), "[00:00:28] Meeting\n")
+
     def test_write_error_recovers_partial(self):
-        with patch("file_transcriber.load_whisper_model", return_value=self.fake_model()), patch(
+        with patch.dict("os.environ", {"LOCALAPPDATA": str(self.root)}), patch(
+            "file_transcriber.load_whisper_model", return_value=self.fake_model()
+        ), patch(
             "file_transcriber.AtomicTranscriptWriter.refresh", side_effect=OSError("locked")
         ):
             self.worker.run()
@@ -251,6 +285,31 @@ class FileTranscriptionTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "failed")
         self.assertIn("recovery", result["output_path"])
         self.assertIn("Meeting discussion", Path(result["output_path"]).read_text())
+
+    def test_retained_backup_path_is_reported_alongside_file_recovery(self):
+        from win_transcript import TranscriptBackupError
+
+        writer = file_transcriber.AtomicTranscriptWriter(str(self.worker.output_path))
+        original_write = writer._write_atomic
+
+        def save(target, rows):
+            if target == self.worker.output_path:
+                raise TranscriptBackupError("Original saved at retained.bak")
+            original_write(target, rows)
+
+        with (
+            patch.dict("os.environ", {"LOCALAPPDATA": str(self.root)}),
+            patch("file_transcriber.load_whisper_model", return_value=self.fake_model()),
+            patch("file_transcriber.AtomicTranscriptWriter", return_value=writer),
+            patch.object(writer, "_write_atomic", side_effect=save),
+        ):
+            self.worker.run()
+        result = self.events[-1][1]
+        self.assertEqual(result["outcome"], "failed")
+        self.assertIn("Meeting discussion", Path(result["output_path"]).read_text())
+        errors = [data["message"] for event, data in self.events if event == "error"]
+        self.assertTrue(any("retained.bak" in message for message in errors))
+        self.assertTrue(any(result["output_path"] in message for message in errors))
 
     def test_source_cannot_be_output(self):
         original = self.source.read_bytes()
@@ -269,6 +328,20 @@ class FileTranscriptionTests(unittest.TestCase):
             load_whisper_model(self.config)
             self.assertTrue(constructor.call_args.kwargs["local_files_only"])
             self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+
+    def test_saved_recordings_work_without_onnx_vad(self):
+        import numpy as np
+
+        model = SimpleNamespace(transcribe=Mock(return_value=([], None)))
+        with patch.dict(sys.modules, {"onnxruntime": None}), patch(
+            "file_transcriber.load_whisper_model", return_value=model
+        ), patch("file_transcriber.DecodedAudio") as decoder:
+            decoder.return_value.__enter__.return_value.samples.return_value = [np.full(16000, 0.1)]
+            self.worker.run()
+
+        self.assertEqual(self.events[-1][1]["outcome"], "completed")
+        model.transcribe.assert_called_once()
+        self.assertIs(model.transcribe.call_args.kwargs["vad_filter"], False)
 
     def test_saved_recordings_use_near_full_whisper_windows(self):
         from file_transcriber import FILE_OVERLAP_SECONDS, FILE_WINDOW_SECONDS

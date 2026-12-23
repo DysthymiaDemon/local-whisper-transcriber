@@ -1,16 +1,19 @@
 """Isolate native Vulkan failures from the GUI and retry interrupted audio on CPU."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 from model_integrity import load_model_manifest, manifest_entry, managed_model_repo
 from win_job import close_job, contain_process
+from win_storage import private_runtime_root
 
 STARTUP_SECONDS = 90
 WINDOW_SECONDS = 45
@@ -30,6 +33,7 @@ class VulkanModel:
     def __init__(self, folder: Path, threads: int, cpu_factory):
         self._lock = threading.Lock()
         self._job = None
+        self._workspace = None
         self.process = None
         self._cpu_factory = cpu_factory
         self._cpu = None
@@ -51,7 +55,15 @@ class VulkanModel:
             self._job = contain_process(self.process, 8 * 1024**3)
             if not self._job:
                 raise RuntimeError("Could not isolate the Vulkan worker")
-            setup = dict(folder=str(folder.resolve()), digest=digest, threads=threads)
+            # The parent outlives the worker, even on job termination. Windows
+            # keeps loaded DLLs open until that process exits.
+            self._workspace = tempfile.TemporaryDirectory(
+                prefix="OfflineMeetingTranscriberGPU-", dir=private_runtime_root(), ignore_cleanup_errors=True
+            )
+            # A cached model can still be loaded when the GUI exits. Stop it
+            # before TemporaryDirectory's finalizer tries to remove locked DLLs.
+            atexit.register(self._stop_worker)
+            setup = dict(folder=str(folder.resolve()), digest=digest, threads=threads, workspace=self._workspace.name)
             self.adapter = self._exchange(setup, b"", STARTUP_SECONDS)["adapter"]
         except Exception as exc:
             self._fallback(exc)
@@ -101,13 +113,18 @@ class VulkanModel:
                     pipe.close()
                 except OSError:
                     pass
+        if self._workspace is not None:
+            self._workspace.cleanup()
+            self._workspace = None
 
     def close(self):
         with self._lock:
+            atexit.unregister(self._stop_worker)
             self._stop_worker()
             self._cpu = None
 
     def _fallback(self, reason):
+        atexit.unregister(self._stop_worker)
         self._stop_worker()
         self.adapter = ""
         self.fallback_reason = f"Using the CPU because AMD Vulkan is unavailable. {str(reason).rstrip('.')}."

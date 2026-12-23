@@ -422,13 +422,14 @@ class MainWindow(QMainWindow):
             started = time.monotonic()
             try:
                 model = preload_whisper_model(config)
+                repo_id = verified_model_repo(config)
             except Exception as exc:
                 self.bridge.event.emit(
                     "model_status", {"state": "failed", "message": f"Speech model failed to load: {exc}"}
                 )
                 return
             seconds = time.monotonic() - started
-            if verified_model_repo(config) is None:
+            if repo_id is None:
                 # The engine's check found a custom folder, not one setup manages, so nothing was compared.
                 self.bridge.event.emit(
                     "log",
@@ -601,12 +602,14 @@ class MainWindow(QMainWindow):
             if names.count(label) > 1:
                 label += f" ({device['id']})"
             self.system_device_combo.addItem(label, device["id"])
-        default_mic = next((d["index"] for d in devices if d.get("default_wasapi")), None)
+        default_mic = INPUT_DEVICE
+        if not any(device["index"] == default_mic for device in devices):
+            default_mic = next((d["index"] for d in devices if d.get("default_wasapi")), None)
         self._set_capture_default_values(default_mic)
         self._update_capture_controls()
 
     def _set_capture_default_values(self, default_mic: int | None) -> None:
-        self._set_combo_current_data(self.device_combo, INPUT_DEVICE if INPUT_DEVICE is not None else default_mic)
+        self._set_combo_current_data(self.device_combo, default_mic)
         if SYSTEM_DEVICE is not None:
             combo = self.system_device_combo
             index = combo.findData(SYSTEM_DEVICE)
