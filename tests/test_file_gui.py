@@ -264,6 +264,28 @@ class FileGuiTests(unittest.TestCase):
         self.assertEqual(self.window.model_button.text(), "Start Model")
         self.assertIn("stopped", self.window.model_status_label.text())
 
+    def test_unload_error_reports_failure_instead_of_success(self):
+        self.unload.side_effect = RuntimeError("worker cleanup failed")
+        with patch.object(gui.EngineConfig, "validate", return_value=[]), patch.object(
+            self.window, "_write_error_log"
+        ) as log:
+            self.window.model_button.click()
+            self.wait_for_model_state(gui.MODEL_READY)
+            self.window.model_button.click()
+            self.wait_for_model_state(gui.MODEL_STOPPED)
+        message = self.window.model_status_label.text()
+        self.assertIn("worker cleanup failed", message)
+        self.assertNotIn("Speech model stopped", self.window.log_box.toPlainText())
+        log.assert_called_once_with("Speech model stop", message)
+        self.assertTrue(self.window.model_button.isEnabled())
+
+    def test_missing_cache_entry_does_not_claim_successful_cleanup(self):
+        self.unload.return_value = False
+        self.window._set_model_state(gui.MODEL_READY)
+        self.window.model_button.click()
+        self.wait_for_model_state(gui.MODEL_STOPPED)
+        self.assertIn("No matching model", self.window.model_status_label.text())
+
     def test_model_button_is_locked_while_recording(self):
         self.window.engine = MagicMock()
         self.window._set_running(True)

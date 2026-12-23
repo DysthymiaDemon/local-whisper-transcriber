@@ -4,9 +4,10 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
@@ -184,6 +185,66 @@ class ManagedModelTests(unittest.TestCase):
                     load_whisper_model(EngineConfig(whisper_model_dir=str(folder)))
             self.assertEqual(len(calls), 1)
             self.assertTrue((self.model / MODEL_SOURCE_FILE).exists())
+
+    def test_unload_closes_only_the_loaded_vulkan_model_after_a_managed_alias_conflict(self):
+        folder = self.model.parent / "openai-turbo"
+        write_model(folder)
+        write_model_source(folder, SETUP_MODEL_REPOS[folder.name], REVISION)
+        config = EngineConfig(whisper_model_dir=str(folder), device="vulkan")
+        other_config = replace(config, num_workers=2)
+        model, other = Mock(), Mock()
+        model.transcribe.return_value = ([], None)
+        with patch("vulkan_model.VulkanModel", side_effect=[model, other]):
+            transcriber_engine.preload_whisper_model(config)
+            key = transcriber_engine._model_cache_key(config)
+            load_whisper_model(other_config)
+            self.link_folder(folder.parent / "openai-small-en", folder)
+            with self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+                load_whisper_model(config)
+
+            self.assertTrue(transcriber_engine.unload_whisper_model(replace(config, output_file="other.txt")))
+            model.close.assert_called_once_with()
+            self.assertNotIn(key, transcriber_engine._model_cache)
+            self.assertNotIn(key, transcriber_engine._warmed_models)
+            self.assertNotIn(key, transcriber_engine._verified_models)
+            self.assertFalse(transcriber_engine.unload_whisper_model(config))
+            other.close.assert_not_called()
+            self.assertTrue(transcriber_engine.unload_whisper_model(other_config))
+            other.close.assert_called_once_with()
+            with self.assertRaisesRegex(ModelIntegrityError, "Conflicting"):
+                load_whisper_model(config)
+
+    def test_unload_uses_the_original_folder_when_a_link_is_retargeted(self):
+        write_model_source(self.model, CPU_REPO, REVISION)
+        alias = self.root / "alias"
+        self.link_folder(alias, self.custom)
+        config = EngineConfig(whisper_model_dir=str(alias))
+        managed = EngineConfig(whisper_model_dir=str(self.model))
+        with self.fake_whisper([]):
+            original = load_whisper_model(EngineConfig(whisper_model_dir=str(self.custom)))
+            self.assertIs(load_whisper_model(config), original)
+            other = load_whisper_model(managed)
+            self.custom.rename(self.root / "old")
+            self.link_folder(self.custom, self.model)
+            self.assertTrue(transcriber_engine.unload_whisper_model(config))
+            self.assertIs(load_whisper_model(managed), other)
+            self.assertFalse(transcriber_engine.unload_whisper_model(config))
+
+    def test_disposed_alias_cannot_unload_a_new_instance(self):
+        alias = self.root / "alias"
+        self.link_folder(alias, self.custom)
+        config = EngineConfig(whisper_model_dir=str(self.custom))
+        linked = replace(config, whisper_model_dir=str(alias))
+        for clear_all in (False, True):
+            with self.subTest(clear_all=clear_all), self.fake_whisper([]):
+                self.assertIs(load_whisper_model(config), load_whisper_model(linked))
+                if clear_all:
+                    transcriber_engine.clear_whisper_model_cache()
+                else:
+                    self.assertTrue(transcriber_engine.unload_whisper_model(config))
+                load_whisper_model(config)
+                self.assertFalse(transcriber_engine.unload_whisper_model(linked))
+                self.assertTrue(transcriber_engine.unload_whisper_model(config))
 
     def test_conflicting_model_selection_reaches_picker_without_replacing_the_target(self):
         import bootstrap_launcher as setup
