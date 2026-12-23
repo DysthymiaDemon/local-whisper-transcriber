@@ -177,7 +177,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `09e35067d939c070d4a277a3e2a8e9ad2104ad89a21f08476106290bdec91738`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `738a0d46d96fed802e87f3bcf66f2dbb4fac850c2059519ebef777d559a8240d`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 

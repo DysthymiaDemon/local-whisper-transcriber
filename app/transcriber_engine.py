@@ -185,6 +185,10 @@ def default_wasapi_output_device() -> Optional[int]:
     return None
 
 
+class _PlaybackEndpointError(RuntimeError):
+    """A completed scan found missing or ambiguous playback endpoint IDs."""
+
+
 def loopback_speakers(device_id: str | None) -> list[Any]:
     """Only None requests all outputs. Never substitute a same-name speaker on rescan."""
     import soundcard as sc
@@ -194,12 +198,12 @@ def loopback_speakers(device_id: str | None) -> list[Any]:
     warnings.filterwarnings("ignore", message="data discontinuity in recording")
     speakers = list(sc.all_speakers())
     if any(not isinstance(s.id, str) or not s.id.strip() for s in speakers):
-        raise RuntimeError("Missing Windows playback endpoint ID.")
+        raise _PlaybackEndpointError("Missing Windows playback endpoint ID.")
     if device_id is None:
         return speakers
     chosen = [speaker for speaker in speakers if speaker.id == device_id]
     if not device_id or len(chosen) != 1:
-        raise RuntimeError("Selected WASAPI output is not available for system audio. Choose an output again.")
+        raise _PlaybackEndpointError("Selected WASAPI output is not available for system audio. Choose an output again.")
     return chosen
 
 
@@ -1180,11 +1184,11 @@ class MeetingTranscriberEngine:
                 nonlocal missing_output
                 try:
                     speakers = loopback_speakers(device)
-                except Exception:
+                except Exception as exc:
                     if first_scan:
                         raise
-                    if device is None:
-                        return  # A failed All outputs scan tells us nothing about the active devices.
+                    if device is None or not isinstance(exc, _PlaybackEndpointError):
+                        return  # A failed enumeration tells us nothing about existing recorders.
                     if not missing_output:
                         self._emit("log", {"message": "Selected output unavailable. Reconnect it or choose another output."})
                     speakers = []
@@ -1571,17 +1575,27 @@ _model_cache: dict[tuple[Any, ...], Any] = {}
 _warmed_models: set[tuple[Any, ...]] = set()
 # Approved repo id each cached model was verified as, or None for a custom folder that was not checked.
 _verified_models: dict[tuple[Any, ...], str | None] = {}
+# Disposal only. A configured path can become ambiguous or point elsewhere after a successful load.
+_model_unload_keys: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 _model_cache_lock = threading.Lock()
 
 
-def _model_cache_key(config: EngineConfig) -> tuple[Any, ...]:
+def _model_selection(config: EngineConfig) -> tuple[Any, ...]:
     device = config.device.strip()
     return (
-        str(Path(config.whisper_model_dir).resolve()),
+        Path(config.whisper_model_dir).absolute(),
         device.lower(),
         config.compute_type,
         effective_cpu_threads(config.cpu_threads, device),
         config.num_workers,
+    )
+
+
+def _model_cache_key(config: EngineConfig) -> tuple[Any, ...]:
+    folder, *settings = _model_selection(config)
+    return (
+        str(folder.resolve()),
+        *settings,
         # A setup junction can make a previously custom folder managed without changing its resolved path.
         managed_model_repo(config.whisper_model_dir),
     )
@@ -1607,6 +1621,7 @@ def load_whisper_model(config: EngineConfig) -> Any:
             model = _create_whisper_model(config, backend, repo_id)
             _model_cache[key] = model
             _verified_models[key] = repo_id
+        _model_unload_keys[_model_selection(config)] = key
         return model
 
 
@@ -1647,8 +1662,14 @@ def unload_whisper_model(config: EngineConfig) -> bool:
     """Drop the cached model so its memory (and GPU memory for OpenVINO) is released. Returns True if one was loaded."""
     import gc
 
-    key = _model_cache_key(config)
     with _model_cache_lock:
+        key = _model_unload_keys.get(_model_selection(config))
+        if key is None:
+            return False
+        # Multiple configured paths can have shared this instance through cache hits.
+        for selection, loaded_key in list(_model_unload_keys.items()):
+            if loaded_key == key:
+                del _model_unload_keys[selection]
         model = _model_cache.pop(key, None)
         _warmed_models.discard(key)
         _verified_models.pop(key, None)
@@ -1668,6 +1689,7 @@ def clear_whisper_model_cache() -> None:
         _model_cache.clear()
         _warmed_models.clear()
         _verified_models.clear()
+        _model_unload_keys.clear()
 
 
 def _create_whisper_model(config: EngineConfig, backend: str, repo_id: str | None) -> Any:

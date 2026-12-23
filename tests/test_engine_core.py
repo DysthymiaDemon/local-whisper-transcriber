@@ -709,6 +709,41 @@ class EngineConfigTests(unittest.TestCase):
         substitute.assert_called_with(id="{A}", include_loopback=True)
         self.assertEqual(fake_sc.opened, [])
 
+    def test_failed_initial_output_scan_stops_capture(self):
+        fake_sc = self._fake_soundcard({"A": self._tone})
+        fake_sc.all_speakers = Mock(side_effect=OSError("WASAPI enumeration failed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, events = self._run_loopback_recording(tmp, fake_sc, system_device_id="{A}")
+        self.assertEqual(fake_sc.opened, [])
+        self.assertTrue(any("WASAPI enumeration failed" in msg for msg in self._messages(events, "error")))
+
+    def test_transient_rescan_failure_keeps_verified_output_recording(self):
+        import threading
+
+        failed = threading.Event()
+
+        def samples(frames):
+            failed.wait(3)  # Only return audio after the scan fails.
+            return self._tone(frames)
+
+        fake_sc = self._fake_soundcard({"A": samples, "B": self._silence})
+        speakers = fake_sc.all_speakers()
+
+        def rescan():
+            if fake_sc.opened and not failed.is_set():
+                failed.set()
+                raise OSError("WASAPI enumeration failed")
+            return speakers
+
+        fake_sc.all_speakers = rescan
+        with tempfile.TemporaryDirectory() as tmp:
+            engine, events = self._run_loopback_recording(tmp, fake_sc, system_device_id="{A}")
+        self.assertTrue(failed.is_set())
+        self.assertIsInstance(engine._raw_chunk_queue.get_nowait(), AudioChunk)
+        self.assertEqual([name for name, _ in fake_sc.opened], ["A"])
+        self.assertFalse(self._messages(events, "error"))
+        self.assertFalse(any("Selected output unavailable" in msg for msg in self._messages(events, "log")))
+
     def test_rescan_discards_in_flight_audio_before_reopening_selected_endpoint(self):
         import threading
 

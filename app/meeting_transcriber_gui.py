@@ -465,9 +465,14 @@ class MainWindow(QMainWindow):
 
         def unload() -> None:
             try:
-                unload_whisper_model(config)
-            finally:
-                self.bridge.event.emit("model_status", {"state": MODEL_STOPPED, "message": "Speech model stopped"})
+                unloaded = unload_whisper_model(config)
+            except Exception as exc:
+                self.bridge.event.emit(
+                    "model_status", {"state": "stop_failed", "message": f"Could not stop the speech model: {exc}"}
+                )
+                return
+            message = "Speech model stopped" if unloaded else "No matching model was loaded."
+            self.bridge.event.emit("model_status", {"state": MODEL_STOPPED, "message": message})
 
         threading.Thread(target=unload, name="model-stop", daemon=True).start()
 
@@ -853,6 +858,8 @@ class MainWindow(QMainWindow):
                 self._set_model_state(MODEL_STOPPED)
                 if state == "failed":
                     self._write_error_log("Speech model start", message)
+                elif state == "stop_failed":
+                    self._write_error_log("Speech model stop", message)
         elif event_type == "fatal":
             self._set_model_state(MODEL_STOPPED)
             if self.engine and not self._stopping:
