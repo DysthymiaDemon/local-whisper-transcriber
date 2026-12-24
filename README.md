@@ -31,7 +31,7 @@ The home screen has three buttons:
 - **Transcribe Existing Meeting** asks for a recording (`.mp4`, `.m4a`, `.mp3`, `.wav`, `.webm`, `.mkv`, `.mov`, `.aac` or `.wma`) and where to save the text. The recording is decoded locally and never changed. **Stop** saves what has been transcribed so far.
 - **Close This App** closes Meeting Scribe. If a transcription is running, it finishes safely first.
 
-Each recording is saved to its own file, so earlier meetings are never overwritten:
+Live meetings get a timestamped transcript. When a suggested name is taken, the app adds a number for both live and saved meetings.
 
 ```text
 OfflineMeetingTranscriber\transcripts\meeting_transcript_2026-10-12_093015.txt
@@ -179,7 +179,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `e56fdb3d8816ef7e16d9d3158eb77696741fdf2d1e1fecb11390c0932e382768`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `a0aa471d35ccdd5e13d5bbe76275f0a12916a5a2d4982c5c85bfb0cde7d44ba9`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 

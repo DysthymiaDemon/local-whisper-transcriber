@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -8,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from PySide6.QtWidgets import QApplication
 import meeting_transcriber_gui as gui
+import deployment_policy
 
 
 class FileGuiTests(unittest.TestCase):
@@ -188,6 +190,77 @@ class FileGuiTests(unittest.TestCase):
 
         path = gui.session_output_path("C:/t/meeting_transcript.txt", datetime(2026, 10, 12, 9, 5, 7))
         self.assertEqual(Path(path), Path("C:/t/meeting_transcript_2026-10-12_090507.txt"))
+
+    def test_default_names_avoid_existing_transcripts(self):
+        from datetime import datetime
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = datetime(2026, 10, 12, 9, 5, 7)
+        existing = root / "recording_2026-10-12_090507.txt"
+        existing.touch()
+        self.assertEqual(Path(gui.session_output_path(str(root / "recording.txt"), now)),
+                         root / "recording_2026-10-12_090507_1.txt")
+        (root / "recording.txt").touch()
+        with (
+            patch.object(gui.QFileDialog, "getOpenFileName", return_value=(str(root / "recording.wav"), "")),
+            patch.object(gui.QFileDialog, "getSaveFileName", return_value=("", "")) as save,
+        ):
+            self.window._start_file_transcription()
+            self.assertEqual(Path(save.call_args.args[2]), root / "recording_1.txt")
+
+    def test_saved_and_live_suggestions_skip_links_without_following_them(self):
+        from datetime import datetime
+        from stat import S_IFLNK
+        from types import SimpleNamespace
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        now = datetime(2026, 10, 12, 9, 5, 7)
+        # Simulate links even on Windows machines without link creation privileges.
+        link = SimpleNamespace(st_mode=S_IFLNK)
+        with (
+            patch.object(gui.QFileDialog, "getOpenFileName", return_value=(str(root / "recording.wav"), "")),
+            patch.object(gui.QFileDialog, "getSaveFileName", return_value=("", "")) as save,
+            patch.object(gui, "selected_model_repo"),
+            patch.object(Path, "exists", side_effect=AssertionError("Followed a candidate")),
+            patch.object(Path, "lstat", autospec=True, side_effect=[link, link, FileNotFoundError] * 2) as probe,
+        ):
+            self.window._start_file_transcription()
+            live = gui.session_output_path(str(root / "recording.txt"), now)
+
+        self.assertEqual(Path(save.call_args.args[2]), root / "recording_2.txt")
+        self.assertEqual(Path(live), root / "recording_2026-10-12_090507_2.txt")
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [
+            root / f"{stem}{suffix}.txt"
+            for stem in ("recording", "recording_2026-10-12_090507")
+            for suffix in ("", "_1", "_2")
+        ])
+
+    def test_suggestion_checks_folder_before_probing_names(self):
+        path = Path("folder/meeting.txt")
+        with (
+            patch.object(deployment_policy, "check_local_path", side_effect=deployment_policy.PolicyError) as check,
+            patch.object(Path, "lstat", side_effect=AssertionError("Probed a rejected folder")),
+            self.assertRaises(deployment_policy.PolicyError),
+        ):
+            gui.unused_transcript_path(path)
+        check.assert_called_once_with(path.parent, "transcript folder")
+
+    def test_suggestion_permission_error_stops_saved_and_live_start(self):
+        with (
+            patch.object(gui.QFileDialog, "getOpenFileName", return_value=("meeting.wav", "")),
+            patch.object(gui.QFileDialog, "getSaveFileName") as save,
+            patch.object(gui, "selected_model_repo"),
+            patch.object(gui.EngineConfig, "validate", return_value=[]),
+            patch.object(self.window, "_save_settings"),
+            patch.object(self.window, "_start_model") as start,
+            patch.object(gui.QMessageBox, "critical") as error,
+            patch.object(Path, "lstat", side_effect=PermissionError("Access denied")),
+        ):
+            self.assertFalse(self.window._start_file_transcription())
+            self.window._start_recording()
+        save.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual([call.args[2] for call in error.call_args_list], ["Access denied"] * 2)
 
     def test_stop_failure_still_leaves_stopping_state(self):
         engine = MagicMock()

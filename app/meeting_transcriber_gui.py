@@ -7,7 +7,10 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import deployment_policy
 from file_transcriber import FileTranscriptionWorker
+from model_integrity import ModelIntegrityError, selected_model_repo
 
 from app_config import (
     append_error_log,
@@ -112,7 +115,22 @@ def session_output_path(configured: str, now: datetime | None = None) -> str:
     path = Path(configured)
     stamp = (now or datetime.now()).strftime("%Y-%m-%d_%H%M%S")
     suffix = path.suffix or ".txt"
-    return str(path.with_name(f"{path.stem}_{stamp}{suffix}"))
+    return str(unused_transcript_path(path.with_name(f"{path.stem}_{stamp}{suffix}")))
+
+
+def unused_transcript_path(path: Path) -> Path:
+    """Suggest a fresh name. A replacement can retain a previous file's shared permissions."""
+    deployment_policy.check_local_path(path.parent, "transcript folder")
+    candidate = path
+    index = 1
+    while True:
+        try:
+            # Any directory entry occupies the name, even a dangling link.
+            candidate.lstat()
+        except FileNotFoundError:
+            return candidate
+        candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        index += 1
 
 
 class EngineSignalBridge(QObject):
@@ -349,7 +367,10 @@ class MainWindow(QMainWindow):
         self.capture_mode_combo.currentIndexChanged.connect(self._update_capture_controls)
         self.allow_fallback_checkbox = QCheckBox("Allow mixed fallback to single source")
         self.whisper_path = QLineEdit(WHISPER_MODEL_DIR)
-        self.output_path = QLineEdit(OUTPUT_FILE)
+        output = OUTPUT_FILE
+        if deployment_policy.current().private_transcripts:
+            output = str(deployment_policy.private_transcript_dir() / "meeting_transcript.txt")
+        self.output_path = QLineEdit(output)
         for widget in (
             self.device_combo,
             self.system_device_combo,
@@ -376,7 +397,11 @@ class MainWindow(QMainWindow):
         advanced_layout = QFormLayout(self.advanced_panel)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.addRow("Model folder", self._path_row(self.whisper_path, folder=True))
-        advanced_layout.addRow("Transcript file", self._path_row(self.output_path, folder=False))
+        output_row = self._path_row(self.output_path, folder=False)
+        if deployment_policy.current().private_transcripts:
+            output_row.setEnabled(False)
+            output_row.setToolTip("Policy saves each meeting to a new private transcript.")
+        advanced_layout.addRow("Transcript file", output_row)
         self.advanced_panel.setVisible(False)
         settings_layout.addRow(self.advanced_toggle)
         settings_layout.addRow(self.advanced_panel)
@@ -667,6 +692,9 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self, config: EngineConfig) -> None:
         try:
+            if deployment_policy.current().private_transcripts:
+                # Leave the user's preferred location intact if IT later lifts the policy.
+                config = replace(config, output_file=OUTPUT_FILE)
             save_portable_config(config, root=application_root())
         except Exception as exc:
             self._append_log(f"Settings could not be saved; recording continues: {exc}")
@@ -685,10 +713,14 @@ class MainWindow(QMainWindow):
         self._save_settings(config)
         if self.model_button.state == MODEL_STOPPING:
             return
+        try:
+            session_config = replace(config, output_file=session_output_path(config.output_file))
+        except (OSError, deployment_policy.PolicyError) as exc:
+            QMessageBox.critical(self, "Cannot start recording", str(exc))
+            return
         # Starting the model here does not block: the engine buffers audio until the model is ready.
         self._start_model()
 
-        session_config = replace(config, output_file=session_output_path(config.output_file))
         self.transcript_text.clear()
         self.engine = MeetingTranscriberEngine(session_config)
         self.engine.on_event(lambda event_type, payload: self.bridge.event.emit(event_type, payload))
@@ -713,10 +745,28 @@ class MainWindow(QMainWindow):
         )
         if not source:
             return False
+        try:
+            deployment_policy.check_local_path(Path(source), "recording")
+            selected_model_repo(self.whisper_path.text().strip())
+            suggestion = Path(source).with_suffix(".txt")
+            if deployment_policy.current().private_transcripts:
+                folder = deployment_policy.private_transcript_dir()
+                deployment_policy.check_local_path(folder, "transcript folder")
+                folder.mkdir(mode=0o700, exist_ok=True)
+                suggestion = folder / suggestion.name
+            suggestion = unused_transcript_path(suggestion)
+        except (OSError, ModelIntegrityError, deployment_policy.PolicyError) as exc:
+            QMessageBox.critical(self, "Cannot start transcription", str(exc))
+            return False
         output, _ = QFileDialog.getSaveFileName(
-            self, "Save transcript", str(Path(source).with_suffix(".txt")), "Text files (*.txt)"
+            self, "Save transcript", str(suggestion), "Text files (*.txt)"
         )
         if not output:
+            return False
+        try:
+            deployment_policy.check_transcript_path(Path(output), new=True)
+        except deployment_policy.PolicyError as exc:
+            QMessageBox.critical(self, "Invalid output", str(exc))
             return False
         if Path(source).resolve() == Path(output).resolve():
             QMessageBox.critical(self, "Invalid output", "Output must differ from the source recording.")

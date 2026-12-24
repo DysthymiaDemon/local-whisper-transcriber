@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+from win_storage import private_runtime_root
+
 
 REGISTRY_KEY = r"SOFTWARE\Policies\MeetingScribe"
 
@@ -20,6 +22,7 @@ class PolicyError(ValueError):
 class Policy:
     require_managed_models: bool = False
     local_paths_only: bool = False
+    private_transcripts: bool = False
 
 
 @cache
@@ -48,6 +51,7 @@ def current() -> Policy:
             return Policy(
                 require_managed_models=enabled("RequireManagedModels"),
                 local_paths_only=enabled("LocalPathsOnly"),
+                private_transcripts=enabled("PrivateTranscripts"),
             )
     except OSError as exc:
         raise PolicyError("Cannot read the Meeting Scribe machine policy. Contact IT.") from exc
@@ -76,3 +80,23 @@ def check_local_path(path: Path, label: str) -> None:
         return
     except OSError as exc:
         raise PolicyError(error) from exc
+
+
+def private_transcript_dir() -> Path:
+    try:
+        folder = private_runtime_root() / "MeetingScribe-Transcripts"
+        if folder.is_symlink() or folder.is_junction():
+            raise PolicyError("The private transcript folder cannot be redirected.")
+        return folder
+    except (RuntimeError, OSError) as exc:
+        raise PolicyError("A private local profile is required for transcripts. Contact IT.") from exc
+
+
+def check_transcript_path(path: Path, *, new: bool = False) -> None:
+    check_local_path(path, "transcript")
+    if current().private_transcripts:
+        folder = private_transcript_dir()
+        if path.parent != folder or path.suffix.lower() != ".txt" or ":" in path.name:
+            raise PolicyError(f"Policy requires a new .txt transcript in {folder}.")
+        if new and (path.exists() or path.is_symlink()):
+            raise PolicyError("Policy requires a new transcript. Choose an unused file name.")
