@@ -20,6 +20,7 @@ PAYLOAD_FILES = (
     "app/app_config.py",
     "app/audio_decode_worker.py",
     "app/bootstrap_launcher.py",
+    "app/deployment_policy.py",
     "app/file_transcriber.py",
     "app/meeting_transcriber_gui.py",
     "app/model_integrity.py",

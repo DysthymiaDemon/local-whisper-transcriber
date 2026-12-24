@@ -28,6 +28,7 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 from app_config import append_error_log, application_root, error_log_root, source_root
+import deployment_policy
 import model_integrity
 import openai_models
 import model_picker
@@ -35,11 +36,12 @@ import vulkan_assets
 from model_integrity import (
     MODEL_MANIFEST_FILE,
     MODEL_SOURCE_FILE,
+    faster_whisper_missing_files,
     file_sha256,
+    openvino_missing_files,
     read_model_source_details,
     write_model_source,
 )
-from transcriber_engine import OPENVINO_REQUIRED_MODEL_FILES, faster_whisper_missing_files
 
 
 REQUIRED_IMPORTS: dict[str, str] = {
@@ -466,7 +468,7 @@ def configured_backend(root: Path) -> SpeechBackend | None:
     folder = _configured_model_dir(root)
     if folder is None:
         return CPU_BACKEND
-    repo = model_integrity.managed_model_repo(folder, root)
+    repo = model_integrity.selected_model_repo(folder, root)
     matches = [b for b in MODEL_CHOICES if b.model_downloads[0].repo_id == repo]
     for backend in matches:
         if config_uses_backend(root, backend):
@@ -492,8 +494,8 @@ def backend_active() -> bool:
 def _config_selects_repo(root: Path, repo_id: str) -> bool:
     folder = _configured_model_dir(root)
     try:
-        return folder is not None and model_integrity.managed_model_repo(folder, root) == repo_id
-    except model_integrity.ModelIntegrityError:
+        return folder is not None and model_integrity.selected_model_repo(folder, root) == repo_id
+    except (model_integrity.ModelIntegrityError, deployment_policy.PolicyError):
         return False  # The picker can still switch away from a conflicting folder.
 
 
@@ -624,27 +626,28 @@ def format_model_download_status(
     return f"{filename} \u2022 {current} downloaded \u2022 {elapsed} elapsed"
 
 
-def folder_size_bytes(folder: Path) -> int:
-    if not folder.exists():
-        return 0
-    total = 0
+def _model_files(folder: Path) -> Iterable[Path]:
+    """Check staging and rollback entries before progress or recovery probes them."""
+    deployment_policy.check_local_path(folder, "model folder")
     for path in folder.rglob("*"):
-        if path.is_file():
-            try:
-                total += path.stat().st_size
-            except OSError:
-                continue
+        if model_integrity.checked_model_file(path).is_file():
+            yield path
+
+
+def folder_size_bytes(folder: Path) -> int:
+    total = 0
+    for path in _model_files(folder):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            continue
     return total
 
 
 def largest_file_name(folder: Path, fallback: str) -> str:
     largest_name = fallback
     largest_size = -1
-    if not folder.exists():
-        return largest_name
-    for path in folder.rglob("*"):
-        if not path.is_file():
-            continue
+    for path in _model_files(folder):
         try:
             size = path.stat().st_size
         except OSError:
@@ -1374,7 +1377,7 @@ def ensure_portable_layout(root: Path, template_root: Path | None = None) -> Pat
         if not _distinct_model_location(root, name):
             continue
         model_dir.mkdir(parents=True, exist_ok=True)
-        guide = model_dir / "README_MODEL_FILES.txt"
+        guide = model_integrity.checked_model_file(model_dir / "README_MODEL_FILES.txt")
         if not guide.exists():
             guide.write_text(MODEL_GUIDES[name], encoding="utf-8")
     (root / "transcripts").mkdir(parents=True, exist_ok=True)
@@ -1428,7 +1431,7 @@ def _model_folder_ready(root: Path, name: str) -> bool:
 
 
 def _openvino_model_matches_expected(folder: Path) -> bool:
-    if not all((folder / filename).is_file() for filename in OPENVINO_REQUIRED_MODEL_FILES):
+    if openvino_missing_files(folder):
         return False
     try:
         digest = model_manifest_entry(OPENVINO_MODEL_DOWNLOADS[0].repo_id)["files"].get("config.json")
@@ -1443,6 +1446,7 @@ def _openvino_model_matches_expected(folder: Path) -> bool:
 
 
 def _model_folder_ready_at(folder: Path, name: str) -> bool:
+    deployment_policy.check_local_path(folder, "model folder")
     if name in ("faster-whisper", "openai-turbo", "openai-small-en"):
         return folder.is_dir() and not faster_whisper_missing_files(folder)
     if name == "openvino-whisper":
@@ -1510,10 +1514,10 @@ def model_needs_upgrade(root: Path, spec: ModelDownloadSpec) -> bool:
     target = root / spec.target_subdir
     configured = _configured_model_dir(root)
     try:
-        if configured is not None and model_integrity.managed_model_repo(configured, root) != spec.repo_id:
+        if configured is not None and model_integrity.selected_model_repo(configured, root) != spec.repo_id:
             return False
         expected = model_integrity.managed_model_repo(target, root)
-    except model_integrity.ModelIntegrityError:
+    except (model_integrity.ModelIntegrityError, deployment_policy.PolicyError):
         return True
     if not _model_folder_ready_at(target, spec.name):
         return False
@@ -1770,11 +1774,12 @@ def redirect_cli_download_progress(
 
 
 def _model_folder_preview(folder: Path, limit: int = 12) -> str:
+    deployment_policy.check_local_path(folder, "model folder")
     if not folder.exists():
         return "<folder does not exist>"
     entries = []
     for item in sorted(folder.iterdir(), key=lambda path: path.name.lower()):
-        suffix = "/" if item.is_dir() else ""
+        suffix = "/" if model_integrity.checked_model_file(item).is_dir() else ""
         entries.append(f"{item.name}{suffix}")
         if len(entries) >= limit:
             break
@@ -1783,7 +1788,9 @@ def _model_folder_preview(folder: Path, limit: int = 12) -> str:
 
 def model_download_staging_dir(root: Path, spec: ModelDownloadSpec) -> Path:
     runtime_root = local_runtime_dir(root).resolve()
-    staging = (runtime_root / "model-downloads" / spec.name).resolve()
+    staging = runtime_root / "model-downloads" / spec.name
+    deployment_policy.check_local_path(staging, "model staging folder")
+    staging = staging.resolve()
     if not staging.is_relative_to(runtime_root):
         raise RuntimeError(f"Unsafe model download staging path: {staging}")
     return staging
@@ -1798,7 +1805,9 @@ def prepare_model_download_staging_dir(root: Path, spec: ModelDownloadSpec) -> P
 
 
 def model_rollback_path(target: Path) -> Path:
-    return target.parent / f".{target.name}.rollback"
+    rollback = target.parent / f".{target.name}.rollback"
+    deployment_policy.check_local_path(rollback, "model rollback folder")
+    return rollback
 
 
 MODEL_ROLLBACK_REMOVE_ATTEMPTS = 5
@@ -1829,7 +1838,7 @@ def remove_model_rollback(rollback: Path) -> bool:
 
 
 def _folder_has_files(folder: Path) -> bool:
-    return any(item.is_file() for item in folder.rglob("*"))
+    return any(_model_files(folder))
 
 
 def clear_stale_model_rollback(spec: ModelDownloadSpec, target: Path) -> None:
@@ -1857,12 +1866,13 @@ def clear_stale_model_rollback(spec: ModelDownloadSpec, target: Path) -> None:
 
 def _copy_approved_files(staging: Path, target: Path, names: Iterable[str]) -> None:
     """Copy only regular files from one approved directory, without importing staging metadata."""
+    deployment_policy.check_local_path(staging, "model folder")
     if staging.is_symlink() or staging.is_junction():
         raise RuntimeError(f"Unexpected link in model staging: {staging}")
     target.mkdir()
     for name in names:
         source = staging / name
-        if Path(name).name != name or not stat.S_ISREG(source.lstat().st_mode):
+        if Path(name).name != name or not stat.S_ISREG(model_integrity.checked_model_file(source).lstat().st_mode):
             raise RuntimeError(f"Expected a regular model file: {name}")
         shutil.copyfile(source, target / name)
 
@@ -2618,11 +2628,25 @@ def run_bootstrap(*, show_setup: bool = False) -> int:
         splash_status = None
 
     try:
-        current = configured_backend(root)
-    except model_integrity.ModelIntegrityError as exc:
+        deployment_policy.check_local_path(root, "transcriber installation")
+        for name in model_integrity.SETUP_MODEL_REPOS:
+            deployment_policy.check_local_path(root / "models" / name, "model folder")
+        return _run_bootstrap(root, package_root, splash, splash_status, show_setup)
+    except deployment_policy.PolicyError as exc:
         from tkinter import messagebox
 
-        messagebox.showwarning("Model folder conflict", str(exc), parent=splash)
+        messagebox.showerror("Meeting Scribe policy", str(exc), parent=splash)
+        close_startup_splash(splash)
+        return 1
+
+
+def _run_bootstrap(root: Path, package_root: Path, splash, splash_status, show_setup: bool) -> int:
+    try:
+        current = configured_backend(root)
+    except (model_integrity.ModelIntegrityError, deployment_policy.PolicyError) as exc:
+        from tkinter import messagebox
+
+        messagebox.showwarning("Choose a managed model", str(exc), parent=splash)
         current = CPU_BACKEND
         show_setup = True
     custom_model = current is None

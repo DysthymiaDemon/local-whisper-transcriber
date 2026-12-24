@@ -179,7 +179,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `21e183280b7bd3686a06107c6eaee1a50953717644a4ed9d49e9c6faf0aa1cb3`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `e56fdb3d8816ef7e16d9d3158eb77696741fdf2d1e1fecb11390c0932e382768`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -192,6 +192,17 @@ The launcher also checks its own embedded files. That check only catches damage,
 ### Corporate HTTPS inspection
 
 Setup trusts the Windows certificate store through `truststore`. If downloads still fail with `CERTIFICATE_VERIFY_FAILED`, IT can place `company-ca.pem`, `corporate-ca.pem` or `ca-bundle.pem` in the installation folder, or set `LOCAL_WHISPER_CA_BUNDLE`.
+
+## Windows deployment policy
+
+IT can set the following optional DWORD values under the 64-bit machine key `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\MeetingScribe`. Set a value to `1` to enable it. Missing values and `0` keep the default behavior. Restart Meeting Scribe after changes. Invalid values or unreadable policy stop startup. These settings are separate from the user's `config.json`.
+
+| Value | Effect when enabled |
+|---|---|
+| `RequireManagedModels` | Setup offers the approved picker if a custom folder was configured. The app checks the selection before preload, capture, file decoding and cache reuse. Normal model verification still runs on fresh loads. |
+| `LocalPathsOnly` | Requires absolute paths on fixed local drives for the installation checked by setup and selected model folders and files. Rejects mapped network drives, UNC paths, links and redirected path components. CPU and OpenVINO loads need enough free space in the local profile for a temporary copy of the model inputs. |
+
+These controls apply inside the app. Deploy the launcher and runtime from trusted local storage. The launcher extracts files before setup runs. The path checks do not govern Windows file pickers, sync software, native library activity or setup downloads. For a disconnected installation, [stage the locked wheels and managed model](docs/offline_setup.md). Keep Windows sharing, clipboard, sync and retention policy in place.
 
 ## Where files go
 

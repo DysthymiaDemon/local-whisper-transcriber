@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
+import deployment_policy
+import file_transcriber
 import model_integrity  # noqa: E402
 import transcriber_engine  # noqa: E402
 from model_integrity import (  # noqa: E402
@@ -68,6 +71,166 @@ class ManagedModelTests(unittest.TestCase):
         transcriber_engine.clear_whisper_model_cache()
         self.addCleanup(transcriber_engine.clear_whisper_model_cache)
 
+    def enable_local_models(self):
+        policy = deployment_policy.Policy(local_paths_only=True)
+        self.enterContext(patch.object(deployment_policy, "current", return_value=policy))
+        self.enterContext(patch.object(deployment_policy, "_fixed_drive", return_value=True))
+        self.enterContext(patch.object(model_integrity, "private_runtime_root", return_value=self.root))
+
+    def redirect_file(self, path):
+        target = self.root / ("redirected-" + path.name)
+        if path.exists():
+            path.rename(target)
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+    def test_local_custom_model_rejected_before_following_file_probe(self):
+        self.enable_local_models()
+        config = EngineConfig(whisper_model_dir=str(self.custom), output_file=str(self.root / "out.txt"))
+        self.assertEqual(config.validate(), [])
+        weights = self.custom / "model.bin"
+        self.redirect_file(weights)
+        is_file = Path.is_file
+
+        def probe(path):
+            self.assertNotEqual(path, weights)
+            return is_file(path)
+
+        with patch.object(Path, "is_file", probe), patch.object(transcriber_engine, "_create_whisper_model") as load:
+            self.assertIn("model file", " ".join(config.validate()))
+            with self.assertRaises(deployment_policy.PolicyError):
+                load_whisper_model(config)
+            load.assert_not_called()
+
+    def test_setup_rejects_a_windows_reparse_point_before_reading_the_marker(self):
+        import bootstrap_launcher as setup
+
+        self.enable_local_models()
+        write_model_source(self.model, CPU_REPO, REVISION)
+        lstat = Path.lstat
+
+        def reparse_marker(path):
+            if path == self.model / MODEL_SOURCE_FILE:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with (
+            patch.object(Path, "lstat", reparse_marker),
+            patch.object(setup, "_install_backend", None),
+            patch.object(setup, "runtime_root", return_value=self.root),
+            patch.object(setup, "create_startup_splash", return_value=(None, None)),
+            patch.object(setup, "missing_runtime_imports", return_value=[]),
+            patch("tkinter.messagebox.showerror") as error,
+            patch.object(setup, "launch_gui") as launch,
+        ):
+            self.assertEqual(setup.run_bootstrap(), 1)
+        self.assertIn("model file", error.call_args.args[1])
+        launch.assert_not_called()
+
+    def test_local_setup_and_fresh_load_reject_redirected_entries(self):
+        import bootstrap_launcher as setup
+
+        self.enable_local_models()
+        write_model_source(self.model, CPU_REPO, REVISION)
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        manifest = model_integrity.load_model_manifest()
+        manifest[GPU_REPO]["files"]["config.json"] = hashlib.sha256(FILES["config.json"]).hexdigest()
+        self.enterContext(patch.object(model_integrity, "load_model_manifest", return_value=manifest))
+        for folder, spec, device, names in (
+            (self.model, setup.DEFAULT_MODEL_DOWNLOADS[0], "cpu",
+             (MODEL_SOURCE_FILE, "model.bin", "vocabulary.json", "preprocessor_config.json")),
+            (self.gpu_model, setup.OPENVINO_MODEL_DOWNLOADS[0], "openvino:GPU",
+             ("config.json", "openvino_encoder_model.xml", "openvino_decoder_model.bin")),
+        ):
+            for name in names:
+                path = folder / name
+                with self.subTest(name=name):
+                    if name == "vocabulary.json":
+                        (folder / "vocabulary.txt").write_bytes(b"alternate")
+                    self.redirect_file(path)
+                    with self.assertRaises(deployment_policy.PolicyError):
+                        setup.model_needs_upgrade(self.root, spec)
+                    with self.assertRaises(deployment_policy.PolicyError):
+                        load_whisper_model(EngineConfig(whisper_model_dir=str(folder), device=device))
+                    if name == "vocabulary.json":
+                        (folder / "vocabulary.txt").unlink()
+                    path.unlink()
+                    target = self.root / ("redirected-" + name)
+                    if target.exists():
+                        target.rename(path)
+
+    def test_local_loaders_only_see_private_copies_of_known_inputs(self):
+        self.enable_local_models()
+        write_model_source(self.model, CPU_REPO, REVISION)
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+        for folder, device, expected in (
+            (self.custom, "cpu", FILES),
+            (self.model, "cpu", FILES),
+            (self.gpu_model, "openvino:GPU", transcriber_engine.OPENVINO_REQUIRED_MODEL_FILES),
+        ):
+            (folder / "unlisted.bin").write_bytes(b"extra")
+
+            def load(path, *args, **kwargs):
+                local = Path(path)
+                self.assertNotEqual(local, folder)
+                self.assertEqual({p.name for p in local.iterdir()}, set(expected))
+                for name in expected:
+                    self.assertFalse((local / name).samefile(folder / name))
+                    self.assertEqual((local / name).read_bytes(), (folder / name).read_bytes())
+                return object()
+
+            loader = Mock(side_effect=load)
+            with self.subTest(folder=folder), patch.dict(sys.modules, {
+                "faster_whisper": SimpleNamespace(WhisperModel=loader),
+                "openvino_genai": SimpleNamespace(WhisperPipeline=loader),
+            }):
+                load_whisper_model(EngineConfig(whisper_model_dir=str(folder), device=device))
+                loader.assert_called_once()
+                self.assertFalse(Path(loader.call_args.args[0]).exists())
+
+    def test_managed_copy_is_verified_before_native_load(self):
+        self.enable_local_models()
+        write_model_source(self.model, CPU_REPO, REVISION)
+        calls = []
+        with self.fake_whisper(calls), patch.object(model_integrity.shutil, "copyfileobj", return_value=None):
+            with self.assertRaisesRegex(ModelIntegrityError, "changed during loading"):
+                load_whisper_model(EngineConfig(whisper_model_dir=str(self.model)))
+        self.assertEqual(calls, [])
+        self.assertFalse(list(self.root.glob("MeetingScribeModel-*")))
+
+    def test_local_openvino_retry_rechecks_source_before_loading(self):
+        self.enable_local_models()
+        write_model_source(self.gpu_model, GPU_REPO, REVISION)
+
+        def fail_gpu(path, device, **kwargs):
+            self.redirect_file(self.gpu_model / "openvino_encoder_model.bin")
+            raise RuntimeError("device unavailable")
+
+        pipeline = Mock(side_effect=fail_gpu)
+        with patch.dict(sys.modules, {"openvino_genai": SimpleNamespace(WhisperPipeline=pipeline)}):
+            with self.assertRaises(deployment_policy.PolicyError):
+                load_whisper_model(EngineConfig(whisper_model_dir=str(self.gpu_model), device="openvino:GPU"))
+        pipeline.assert_called_once()
+
+    def test_local_vulkan_rejects_redirected_assets_and_late_cpu_input(self):
+        import vulkan_assets
+
+        self.enable_local_models()
+        folder = self.model.parent / "openai-turbo"
+        write_model(folder)
+        write_model_source(folder, SETUP_MODEL_REPOS[folder.name], REVISION)
+        self.link_folder(folder / "vulkan", self.custom)
+        with self.assertRaises(deployment_policy.PolicyError):
+            vulkan_assets.stage_vulkan(folder, "digest", self.root / "workspace")
+        with patch("vulkan_model.VulkanModel") as vulkan, self.fake_whisper([]):
+            load_whisper_model(EngineConfig(whisper_model_dir=str(folder), device="vulkan"))
+            load_cpu = vulkan.call_args.args[2]
+            self.redirect_file(folder / "tokenizer.json")
+            with self.assertRaises(deployment_policy.PolicyError):
+                load_cpu()
+
     def test_setup_folders_are_managed_by_location(self):
         self.assertEqual(managed_model_repo(self.model), CPU_REPO)
         self.assertEqual(managed_model_repo(self.gpu_model), GPU_REPO)
@@ -77,6 +240,49 @@ class ManagedModelTests(unittest.TestCase):
         self.assertIsNone(verify_managed_model(self.custom))
         write_model_source(self.custom, "someone/else")
         self.assertIsNone(verify_managed_model(self.custom))
+
+    def test_managed_only_blocks_custom_models_before_cache_capture_or_decoding(self):
+        import bootstrap_launcher
+
+        config = EngineConfig(whisper_model_dir=str(self.custom))
+        with self.fake_whisper([]):
+            load_whisper_model(config)
+        (self.root / "config.json").write_text(json.dumps({
+            "whisper_model_dir": str(self.custom), "require_managed_models": False,
+        }))
+        events = []
+        with (
+            patch.object(deployment_policy, "current", return_value=deployment_policy.Policy(require_managed_models=True)),
+            patch.object(transcriber_engine.threading.Thread, "start") as start,
+            patch.object(file_transcriber, "DecodedAudio") as decoder,
+        ):
+            with self.assertRaisesRegex(ModelIntegrityError, "only managed"):
+                bootstrap_launcher.configured_backend(self.root)
+            with self.assertRaisesRegex(ModelIntegrityError, "only managed"):
+                transcriber_engine.preload_whisper_model(config)
+            with self.assertRaisesRegex(ValueError, "only managed"):
+                transcriber_engine.MeetingTranscriberEngine(config).start()
+            start.assert_not_called()
+            worker = file_transcriber.FileTranscriptionWorker(
+                config, str(self.root / "demo.wav"), str(self.root / "demo.txt"),
+                lambda name, data: events.append((name, data)),
+            )
+            worker.run()
+            decoder.assert_not_called()
+            self.assertIn("only managed", events[0][1]["message"])
+            self.assertEqual(events[-1][1]["outcome"], "failed")
+
+    def test_managed_only_allows_verified_cpu_and_intel_models(self):
+        with (
+            patch.object(deployment_policy, "current", return_value=deployment_policy.Policy(require_managed_models=True)),
+            patch.object(transcriber_engine, "_create_whisper_model", return_value=object()),
+        ):
+            for folder, repo, device in [(self.model, CPU_REPO, "cpu"), (self.gpu_model, GPU_REPO, "openvino:GPU")]:
+                write_model_source(folder, repo, REVISION)
+                config = EngineConfig(whisper_model_dir=str(folder), device=device)
+                self.assertEqual(config.validate(), [])
+                load_whisper_model(config)
+                self.assertEqual(verified_model_repo(config), repo)
 
     def test_matching_managed_folder_passes(self):
         write_model_source(self.model, CPU_REPO, REVISION)
@@ -493,7 +699,8 @@ class ManagedModelTests(unittest.TestCase):
             load_whisper_model(config)
             self.assertEqual(verified_model_repo(config), repo)
             load_cpu = vulkan.call_args.args[2]
-            load_cpu()
+            with patch.object(deployment_policy, "current", return_value=deployment_policy.Policy(require_managed_models=True)):
+                load_cpu()
             self.assertEqual(len(calls), 1)
             with patch.object(model_integrity, "managed_model_repo", return_value=None):
                 with self.assertRaisesRegex(ModelIntegrityError, "changed before CPU fallback"):

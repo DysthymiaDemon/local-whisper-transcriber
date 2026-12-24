@@ -19,14 +19,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 
+import deployment_policy
 from model_integrity import (
     FASTER_WHISPER_REQUIRED_MODEL_FILES,
     FASTER_WHISPER_VOCABULARY_FILES,
     OPENVINO_REQUIRED_MODEL_FILES,
     ModelIntegrityError,
+    faster_whisper_missing_files,
     load_model_manifest,
-    managed_model_repo,
+    loader_model_dir,
+    openvino_missing_files,
     manifest_entry,
+    selected_model_repo,
     verify_managed_model,
 )
 from win_transcript import TranscriptBackupError
@@ -51,18 +55,6 @@ def _model_backend(device: str) -> str:
     if device.startswith("openvino"):
         return "openvino"
     return "vulkan" if device == "vulkan" else "ctranslate2"
-
-
-def faster_whisper_missing_files(folder: Path) -> list[str]:
-    """Files a CTranslate2 Whisper folder needs so faster-whisper never falls back to a download."""
-    missing = [name for name in FASTER_WHISPER_REQUIRED_MODEL_FILES if not (folder / name).is_file()]
-    if not any((folder / name).is_file() for name in FASTER_WHISPER_VOCABULARY_FILES):
-        missing.append(" or ".join(FASTER_WHISPER_VOCABULARY_FILES))
-    return missing
-
-
-def openvino_missing_files(folder: Path) -> list[str]:
-    return [name for name in OPENVINO_REQUIRED_MODEL_FILES if not (folder / name).is_file()]
 
 
 def rms_to_meter_percent(rms: float) -> int:
@@ -461,22 +453,26 @@ class EngineConfig:
         if capture_mode != CAPTURE_MODE_MIC:
             if os.name != "nt":
                 errors.append("Loopback capture requires Windows platform support.")
-        whisper_path = self._validate_folder("Whisper model", self.whisper_model_dir, errors)
-        if whisper_path:
-            if _model_backend(self.device) == "openvino":
-                missing = openvino_missing_files(whisper_path)
-                if missing:
-                    errors.append(
-                        "Whisper OpenVINO model is incomplete: expected "
-                        f"{', '.join(missing)} in {whisper_path}."
-                    )
+        try:
+            selected_model_repo(self.whisper_model_dir)
+            whisper_path = self._validate_folder("Whisper model", self.whisper_model_dir, errors)
+            if not whisper_path:
+                return errors
+            openvino = _model_backend(self.device) == "openvino"
+            missing = openvino_missing_files(whisper_path) if openvino else faster_whisper_missing_files(whisper_path)
+        except (ModelIntegrityError, deployment_policy.PolicyError) as exc:
+            return [*errors, str(exc)]
+        if missing:
+            if openvino:
+                errors.append(
+                    "Whisper OpenVINO model is incomplete: expected "
+                    f"{', '.join(missing)} in {whisper_path}."
+                )
             else:
-                missing = faster_whisper_missing_files(whisper_path)
-                if missing:
-                    errors.append(
-                        f"Whisper model is incomplete: expected {', '.join(missing)} in "
-                        f"{whisper_path}. Copy a complete CTranslate2 faster-whisper model folder into this path."
-                    )
+                errors.append(
+                    f"Whisper model is incomplete: expected {', '.join(missing)} in "
+                    f"{whisper_path}. Copy a complete CTranslate2 faster-whisper model folder into this path."
+                )
         return errors
 
     @staticmethod
@@ -701,7 +697,7 @@ class OpenVinoWhisperModel:
         self.fallback_reason = ""
         try:
             self.pipeline = self._create_pipeline(ov_genai, device)
-        except ModelIntegrityError:
+        except (ModelIntegrityError, deployment_policy.PolicyError):
             raise
         except Exception as exc:
             if device.upper() == "CPU":
@@ -716,14 +712,14 @@ class OpenVinoWhisperModel:
             raise ModelIntegrityError("The model folder changed before OpenVINO retry. Reload the model.")
 
     def _create_pipeline(self, ov_genai: Any, device: str) -> Any:
-        model_dir = self.model_dir
-        cache_dir = _openvino_cache_dir(model_dir, self._repo_id, device)
-        if cache_dir is None:
-            return ov_genai.WhisperPipeline(model_dir, device)
-        try:
-            return ov_genai.WhisperPipeline(model_dir, device, CACHE_DIR=str(cache_dir))
-        except (TypeError, OSError):
-            self._recheck_model()
+        cache_dir = _openvino_cache_dir(self.model_dir, self._repo_id, device)
+        if cache_dir is not None:
+            with loader_model_dir(self.model_dir, self._repo_id, "openvino") as model_dir:
+                try:
+                    return ov_genai.WhisperPipeline(model_dir, device, CACHE_DIR=str(cache_dir))
+                except (TypeError, OSError):
+                    self._recheck_model()
+        with loader_model_dir(self.model_dir, self._repo_id, "openvino") as model_dir:
             return ov_genai.WhisperPipeline(model_dir, device)
 
     def transcribe(self, samples: Any, **kwargs: Any) -> tuple[list[Any], Any]:
@@ -1589,12 +1585,14 @@ def _model_selection(config: EngineConfig) -> tuple[Any, ...]:
 
 
 def _model_cache_key(config: EngineConfig) -> tuple[Any, ...]:
+    # Apply policy before resolving a path or looking up any cached instance.
+    repo = selected_model_repo(config.whisper_model_dir)
     folder, *settings = _model_selection(config)
     return (
         str(folder.resolve()),
         *settings,
         # A setup junction can make a previously custom folder managed without changing its resolved path.
-        managed_model_repo(config.whisper_model_dir),
+        repo,
     )
 
 
@@ -1723,7 +1721,8 @@ def _create_whisper_model(config: EngineConfig, backend: str, repo_id: str | Non
         model_kwargs["cpu_threads"] = cpu_threads
     if config.num_workers > 0:
         model_kwargs["num_workers"] = config.num_workers
-    return WhisperModel(config.whisper_model_dir, **model_kwargs)
+    with loader_model_dir(config.whisper_model_dir, repo_id, backend) as model_dir:
+        return WhisperModel(model_dir, **model_kwargs)
 
 
 def list_input_devices() -> list[dict[str, Any]]:

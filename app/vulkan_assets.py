@@ -7,7 +7,8 @@ import stat
 import zipfile
 from pathlib import Path
 
-from model_integrity import file_sha256, verify_files
+import deployment_policy
+from model_integrity import checked_model_file, file_sha256, verify_files
 from win_storage import private_runtime_root
 
 PACKAGE_URL = ("https://api.nuget.org/v3-flatcontainer/whisper.net.runtime.vulkan/1.9.6/"
@@ -51,7 +52,7 @@ def verify_vulkan(folder: Path, entry: dict) -> list[str]:
 
 
 def _copy_asset(source: Path, destination: Path, limit: int) -> None:
-    info = source.lstat()
+    info = checked_model_file(source).lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
         raise RuntimeError(f"Invalid Vulkan file: {source.name}")
     with source.open("rb") as src, destination.open("xb") as out:
@@ -67,6 +68,8 @@ def _copy_asset(source: Path, destination: Path, limit: int) -> None:
 
 def stage_vulkan(folder: Path, digest: str, workspace: Path) -> Path:
     """Verify the private copies used by both native loaders, independent of later source changes."""
+    source = folder / "vulkan"
+    deployment_policy.check_local_path(source, "Vulkan model folder")
     if (workspace.parent != private_runtime_root() or workspace.resolve(strict=True) != workspace
             or workspace.is_relative_to(folder.resolve()) or workspace.is_junction()):
         raise RuntimeError("Unsafe Vulkan workspace.")
@@ -78,7 +81,6 @@ def stage_vulkan(folder: Path, digest: str, workspace: Path) -> Path:
     # user/admin ACL for mode 0700 on Windows. Copy bytes only, never source ACLs.
     native = workspace / "vulkan"
     native.mkdir(mode=0o700)
-    source = folder / "vulkan"
     error = "Vulkan files missing or changed. Reinstall GPU support in setup."
     if not source.is_dir() or source.is_symlink() or source.is_junction():
         raise RuntimeError(error)

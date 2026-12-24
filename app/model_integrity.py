@@ -11,8 +11,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import stat
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import deployment_policy
+from win_storage import private_runtime_root
 
 MODEL_SOURCE_FILE = "MODEL_SOURCE.json"
 MODEL_MANIFEST_FILE = "model_manifest.json"
@@ -45,13 +53,52 @@ OPENVINO_REQUIRED_MODEL_FILES = (
     "openvino_detokenizer.bin",
 )
 
+# Custom OpenVINO exports can include a separate decoder for subsequent tokens.
+OPENVINO_OPTIONAL_MODEL_FILES = (
+    "openvino_decoder_with_past_model.xml", "openvino_decoder_with_past_model.bin",
+    "config.json", "generation_config.json", "openvino_config.json", "preprocessor_config.json",
+    "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+    "merges.txt", "normalizer.json", "vocab.json",
+)
+
 
 class ModelIntegrityError(RuntimeError):
     """A setup-managed model folder no longer matches the approved file digests."""
 
 
+def checked_model_file(path: Path) -> Path:
+    """Check the leaf before even an existence probe can follow it."""
+    deployment_policy.check_local_path(path, "model file")
+    return path
+
+
+def faster_whisper_missing_files(folder: Path) -> list[str]:
+    """Check both vocabularies even if the first one exists. The loader can select either."""
+    missing = [
+        name for name in FASTER_WHISPER_REQUIRED_MODEL_FILES if not checked_model_file(folder / name).is_file()
+    ]
+    vocabularies = [checked_model_file(folder / name) for name in FASTER_WHISPER_VOCABULARY_FILES]
+    if not any(path.is_file() for path in vocabularies):
+        missing.append(" or ".join(FASTER_WHISPER_VOCABULARY_FILES))
+    checked_model_file(folder / "preprocessor_config.json")
+    return missing
+
+
+def openvino_missing_files(folder: Path) -> list[str]:
+    for name in OPENVINO_OPTIONAL_MODEL_FILES:
+        checked_model_file(folder / name)
+    return [name for name in OPENVINO_REQUIRED_MODEL_FILES if not checked_model_file(folder / name).is_file()]
+
+
+def _check_custom_inputs(folder: Path, backend: str) -> None:
+    missing = openvino_missing_files(folder) if backend == "openvino" else faster_whisper_missing_files(folder)
+    if missing:
+        raise ModelIntegrityError(f"Missing model files: {', '.join(missing)}")
+
+
 def read_model_metadata(path: Path, *, expected_sha256: str | None = None) -> dict[str, Any] | None:
     """Read a small transferred JSON object, checking pinned bytes before decoding."""
+    checked_model_file(path)  # PolicyError is a ValueError, not malformed JSON.
     try:
         if not path.is_file():
             return None
@@ -81,7 +128,8 @@ def write_model_source(folder: Path, repo_id: str, revision: str = "") -> None:
     marker: dict[str, str] = {"repo_id": repo_id}
     if revision:
         marker["revision"] = revision
-    (Path(folder) / MODEL_SOURCE_FILE).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    path = checked_model_file(Path(folder) / MODEL_SOURCE_FILE)
+    path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
 
 
 def default_resources_dir() -> Path:
@@ -120,7 +168,7 @@ def verify_files(folder: Path, entry: dict[str, Any]) -> list[str]:
     """Problems found comparing the files in folder with an approved entry; empty when every file matches."""
     problems: list[str] = []
     for rel_path, expected in sorted(entry["files"].items()):
-        path = Path(folder) / rel_path
+        path = checked_model_file(Path(folder) / rel_path)
         if not path.is_file():
             problems.append(f"missing: {rel_path}")
         elif file_sha256(path) != str(expected).lower():
@@ -151,13 +199,27 @@ def managed_model_repo(folder: Path | str, app_root: Path | None = None) -> str 
     # Keep the configured spelling. An earlier resolved match must never shadow
     # a later literal name, even when both models allow the same backend.
     models = Path(app_root) / "models"
-    matches = [name for name in SETUP_MODEL_REPOS if _same_folder(Path(folder), models / name)]
+    deployment_policy.check_local_path(Path(folder), "model folder")
+    matches = []
+    for name in SETUP_MODEL_REPOS:
+        # _same_folder resolves both paths, even for a custom selection.
+        deployment_policy.check_local_path(models / name, "model folder")
+        if _same_folder(Path(folder), models / name):
+            matches.append(name)
     if len(matches) > 1:
         raise ModelIntegrityError(
             f"Conflicting model folders under {models}: {', '.join(matches)} point to the same location. "
             "Use separate folders for these models or choose another model."
         )
     return SETUP_MODEL_REPOS[matches[0]] if matches else None
+
+
+def selected_model_repo(folder: Path | str, app_root: Path | None = None) -> str | None:
+    """Check the selection before preload, capture, decoding or cache reuse."""
+    repo = managed_model_repo(folder, app_root)
+    if repo is None and deployment_policy.current().require_managed_models:
+        raise ModelIntegrityError("Policy allows only managed speech models. Choose a model in setup.")
+    return repo
 
 
 def check_backend_inputs(folder: Path | None, repo_id: str, entry: dict[str, Any], backend: str) -> None:
@@ -175,14 +237,63 @@ def check_backend_inputs(folder: Path | None, repo_id: str, entry: dict[str, Any
         required = set(FASTER_WHISPER_REQUIRED_MODEL_FILES)
         # Either vocabulary can be selected. Check every variant present in the folder.
         if folder is not None:
-            required.update(name for name in FASTER_WHISPER_VOCABULARY_FILES if (folder / name).is_file())
+            required.update(
+                name for name in FASTER_WHISPER_VOCABULARY_FILES if checked_model_file(folder / name).is_file()
+            )
         if not any(name in files for name in FASTER_WHISPER_VOCABULARY_FILES):
             raise ModelIntegrityError(f"No approved vocabulary for {repo_id}.")
-    if folder is not None and (folder / "preprocessor_config.json").is_file():
+    if folder is not None and checked_model_file(folder / "preprocessor_config.json").is_file():
         required.add("preprocessor_config.json")
     missing = required.difference(files)
     if missing:
         raise ModelIntegrityError(f"No approved {backend} digest for {', '.join(sorted(missing))}.")
+
+
+@contextmanager
+def loader_model_dir(folder: str, repo_id: str | None, backend: str) -> Iterator[str]:
+    """Expose only checked files to native loaders that discover inputs by directory."""
+    if not deployment_policy.current().local_paths_only:
+        yield folder
+        return
+
+    source = Path(folder)
+    deployment_policy.check_local_path(source, "model folder")
+    entry = manifest_entry(load_model_manifest(), repo_id) if repo_id is not None else None
+    if entry is not None:
+        names = entry["files"]
+    elif backend == "openvino":
+        names = (*OPENVINO_REQUIRED_MODEL_FILES, *OPENVINO_OPTIONAL_MODEL_FILES)
+    else:
+        names = (*FASTER_WHISPER_REQUIRED_MODEL_FILES, *FASTER_WHISPER_VOCABULARY_FILES, "preprocessor_config.json")
+
+    # Check all possible inputs before copying large weights. Never copy a whole directory.
+    inputs = []
+    for name in names:
+        if Path(name).name != name or name in ("", "..") or ":" in name:
+            raise ModelIntegrityError(f"Invalid model filename: {name}")
+        path = checked_model_file(source / name)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ModelIntegrityError(f"Expected a regular model file: {name}")
+        inputs.append((path, info))
+
+    profile = private_runtime_root()
+    deployment_policy.check_local_path(profile, "private model directory")
+    with tempfile.TemporaryDirectory(prefix="MeetingScribeModel-", dir=profile, ignore_cleanup_errors=True) as tmp:
+        local = Path(tmp)
+        for path, info in inputs:
+            with checked_model_file(path).open("rb") as src, (local / path.name).open("xb") as dst:
+                if not os.path.samestat(info, os.fstat(src.fileno())):
+                    raise ModelIntegrityError(f"Model file changed during loading: {path.name}")
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+        if entry is None:
+            _check_custom_inputs(local, backend)
+        elif verify_files(local, entry):
+            raise ModelIntegrityError("Model files changed during loading. Reload the model.")
+        yield tmp
 
 
 def verify_managed_model(
@@ -195,13 +306,16 @@ def verify_managed_model(
     """Re-check a setup-managed model folder before it is loaded.
 
     Returns the approved repo id when every file matches, or None for a custom folder chosen under Advanced,
-    which is not checked. Raises ModelIntegrityError when a setup folder has no marker for its approved model and
+    which has no pinned digests. Raises ModelIntegrityError when a setup folder has no marker for its approved model and
     revision, or its files differ from the approved digests. The marker only confirms what setup wrote; the
     expected model comes from the folder's location. Loaders supply the backend so its required inputs
     must also be covered by that model's manifest.
     """
-    repo_id = managed_model_repo(folder, app_root)
+    repo_id = selected_model_repo(folder, app_root)
     if repo_id is None:
+        if backend and deployment_policy.current().local_paths_only:
+            # A preload or delayed retry can bypass EngineConfig.validate().
+            _check_custom_inputs(Path(folder), backend)
         return None
     try:
         entry = manifest_entry(load_model_manifest(resources_dir), repo_id)
