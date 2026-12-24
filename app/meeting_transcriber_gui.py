@@ -204,8 +204,8 @@ class MainWindow(QMainWindow):
         self._load_devices()
         self._set_running(False)
         if CONFIG_LOAD_PROBLEM:
-            log_path = self._write_error_log("Configuration file ignored", CONFIG_LOAD_PROBLEM)
-            self._append_log(f"{CONFIG_LOAD_PROBLEM}. Using default settings. Details saved to {log_path}")
+            log_path = self._write_error_log("Configuration warning", CONFIG_LOAD_PROBLEM)
+            self._append_log(f"{CONFIG_LOAD_PROBLEM} Details saved to {log_path}")
 
     def _build_home_page(self) -> QWidget:
         page = GradientBackground()
@@ -624,7 +624,7 @@ class MainWindow(QMainWindow):
                 combo.addItem("Saved output unavailable. Choose an output", "")
             combo.setCurrentIndex(index)
         self._set_combo_current_data(self.capture_mode_combo, CAPTURE_MODE)
-        self.allow_fallback_checkbox.setChecked(bool(ALLOW_MIXED_FALLBACK))
+        self.allow_fallback_checkbox.setChecked(ALLOW_MIXED_FALLBACK is True)
 
     @staticmethod
     def _set_combo_current_data(combo: QComboBox, value: object) -> None:
@@ -861,7 +861,8 @@ class MainWindow(QMainWindow):
                 elif state == "stop_failed":
                     self._write_error_log("Speech model stop", message)
         elif event_type == "fatal":
-            self._set_model_state(MODEL_STOPPED)
+            if payload.get("source") != "capture":
+                self._set_model_state(MODEL_STOPPED)
             if self.engine and not self._stopping:
                 self._stop_recording()
         elif event_type == "engine_stopped":

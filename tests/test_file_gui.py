@@ -206,6 +206,14 @@ class FileGuiTests(unittest.TestCase):
         self.assertFalse(self.window._stopping)
         self.assertIn("device vanished", self.window.log_box.toPlainText())
 
+    def test_capture_failure_stops_recording_without_resetting_loaded_model(self):
+        self.window.engine = MagicMock()
+        self.window._set_model_state(gui.MODEL_READY)
+        with patch.object(self.window, "_stop_recording") as stop:
+            self.window._handle_engine_event("fatal", {"source": "capture", "message": "Mixed capture stopped"})
+        stop.assert_called_once()
+        self.assertEqual(self.window.model_button.state, gui.MODEL_READY)
+
     def test_fatal_engine_event_stops_session(self):
         self.window.engine = MagicMock()
         self.window._set_model_state(gui.MODEL_STARTING)

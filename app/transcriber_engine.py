@@ -520,6 +520,8 @@ class InputBlockBuffer:
 
     def __init__(self, max_blocks: int = 64):
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=max_blocks)
+        self.ready = threading.Event()
+        self.closed = threading.Event()
 
     def push_from_callback(self, block: Any) -> None:
         try:
@@ -534,6 +536,8 @@ class InputBlockBuffer:
 
     def close(self) -> None:
         """Tell the reader the stream ended; a full queue loses its oldest block rather than the end marker."""
+        # The mixer may already have drained this queue when the other input supplies a block.
+        self.closed.set()
         while True:
             try:
                 self._queue.put_nowait(None)
@@ -967,11 +971,9 @@ class MeetingTranscriberEngine:
         source_buffers: dict[str, np.ndarray] = {}
         source_rates: dict[str, int] = {}
         source_preprocessors: dict[str, AudioPreprocessor] = {}
-        failed_sources: dict[str, str] = {}
-        done_sources: dict[str, str] = {}
         active_sources = {name for name, _ in specs}
         capture_threads: list[threading.Thread] = []
-        allow_fallback = bool(self.config.allow_mixed_fallback)
+        allow_fallback = self.config.allow_mixed_fallback is True
 
         def emit_level(level: float) -> None:
             self._emit("level", {"rms": level, "percent": rms_to_meter_percent(level)})
@@ -1026,46 +1028,34 @@ class MeetingTranscriberEngine:
             else:
                 self._emit("log", {"message": f"No speech detected in final chunk {chunk_index}"})
 
-        def update_mixed_mode() -> bool:
+        def source_available(name: str) -> bool:
+            return name in source_queues and not source_queues[name].closed.is_set()
+
+        def update_active_sources() -> bool:
             nonlocal active_sources
-            if capture_mode != CAPTURE_MODE_MIXED or len(active_sources) <= 1:
+            # Start with every requested input. Only an authorized fallback can shrink this set.
+            remaining = {name for name in active_sources if source_available(name)}
+            if self._stop_event.is_set():
+                return False
+            if remaining == active_sources:
                 return True
-
-            degraded = {name for name in active_sources if name in failed_sources or name in done_sources}
-            if not degraded:
-                return True
-
-            if not allow_fallback and not self._stop_event.is_set():
-                self._emit(
-                    "error",
-                    {
-                        "message": (
-                            "Mixed capture source failed and fallback is disabled. "
-                            "Switch to loopback/mic mode or enable mixed fallback."
-                        )
-                    },
-                )
-                for source_name, reason in failed_sources.items():
-                    self._emit("error", {"message": f"{source_name} failed: {reason}"})
-                for source_name, reason in done_sources.items():
-                    if source_name not in failed_sources:
-                        self._emit("error", {"message": f"{source_name} ended: {reason}"})
+            if capture_mode != CAPTURE_MODE_MIXED:
                 return False
 
-            remaining = [name for name in active_sources if name not in degraded]
-            if len(remaining) == 1:
-                active_sources = {remaining[0]}
-                self._emit(
-                    "log",
-                    {
-                        "message": (
-                            f"Mixed fallback active: continuing with {'microphone' if remaining[0] == CAPTURE_SOURCES_MIC else 'system audio'} only."
-                        )
-                    },
-                )
+            if remaining and allow_fallback:
+                active_sources = remaining
+                label = "microphone" if CAPTURE_SOURCES_MIC in remaining else "system audio"
+                self._emit("log", {"message": f"Mixed fallback active: continuing with {label} only."})
                 return True
 
-            self._emit("error", {"message": "Both mixed capture sources ended."})
+            self._stop_event.set()
+            message = (
+                "Mixed capture stopped because a source failed and fallback is disabled. "
+                "Switch to loopback/mic mode or enable mixed fallback."
+                if remaining else "Both mixed capture sources ended."
+            )
+            self._emit("error", {"message": message})
+            self._emit("fatal", {"source": "capture", "message": message})
             return False
 
         def mix_to_buffer() -> None:
@@ -1119,6 +1109,7 @@ class MeetingTranscriberEngine:
 
             self._emit("log", {"message": f"Opening {source_name} stream..."})
             with sd.InputStream(**kwargs):
+                q.ready.set()
                 self._emit(
                     "log",
                     {
@@ -1217,45 +1208,50 @@ class MeetingTranscriberEngine:
                 if first_scan and not speakers:
                     self._emit("log", {"message": "System audio: no playback device yet; waiting for headset or speakers."})
 
-            # The whole scan-and-mix loop stays in COM: soundcard reads device names and ids through COM.
-            with com_initialized():
-                listen_to_new_devices(first_scan=True)
-                next_scan = time.monotonic() + LOOPBACK_RESCAN_SECONDS
-                waiting_since: float | None = None
-                while not self._stop_event.is_set():
-                    now = time.monotonic()
-                    if now >= next_scan:
-                        listen_to_new_devices(first_scan=False)
-                        next_scan = now + LOOPBACK_RESCAN_SECONDS
-                    with blocks_lock:
-                        live = [device_id for device_id in device_blocks if device_threads[device_id].is_alive()]
-                        pending = [blocks for blocks in device_blocks.values() if blocks]
-                        # Mix once every live device has its next block, or after a short wait so one stalled
-                        # device cannot hold up the rest. Idle devices deliver silence, so they add nothing.
-                        all_ready = all(device_blocks[device_id] for device_id in live)
-                        waited = waiting_since is not None and now - waiting_since >= LOOPBACK_MIX_WAIT_SECONDS
-                        if pending and (all_ready or waited):
-                            mixed = sum(blocks.popleft() for blocks in pending)
-                            q.push_from_callback(np.clip(mixed, -1.0, 1.0))
-                            waiting_since = None
-                            continue
-                    if pending and waiting_since is None:
-                        waiting_since = now
-                    time.sleep(0.01)
-            for thread in device_threads.values():
-                thread.join(timeout=1.0)
-            with blocks_lock:
-                device_blocks.clear()
-            q.close()
+            try:
+                # The whole scan-and-mix loop stays in COM: soundcard reads device names and ids through COM.
+                with com_initialized():
+                    listen_to_new_devices(first_scan=True)
+                    q.ready.set()
+                    next_scan = time.monotonic() + LOOPBACK_RESCAN_SECONDS
+                    waiting_since: float | None = None
+                    while not self._stop_event.is_set():
+                        now = time.monotonic()
+                        if now >= next_scan:
+                            listen_to_new_devices(first_scan=False)
+                            next_scan = now + LOOPBACK_RESCAN_SECONDS
+                        with blocks_lock:
+                            live = [device_id for device_id in device_blocks if device_threads[device_id].is_alive()]
+                            pending = [blocks for blocks in device_blocks.values() if blocks]
+                            # Mix once every live device has its next block, or after a short wait so one stalled
+                            # device cannot hold up the rest. Idle devices deliver silence, so they add nothing.
+                            all_ready = all(device_blocks[device_id] for device_id in live)
+                            waited = waiting_since is not None and now - waiting_since >= LOOPBACK_MIX_WAIT_SECONDS
+                            if pending and (all_ready or waited):
+                                mixed = sum(blocks.popleft() for blocks in pending)
+                                q.push_from_callback(np.clip(mixed, -1.0, 1.0))
+                                waiting_since = None
+                                continue
+                        if pending and waiting_since is None:
+                            waiting_since = now
+                        time.sleep(0.01)
+            finally:
+                # Retire every output even if a later device failed to start and the mic continues.
+                q.close()
+                with blocks_lock:
+                    device_blocks.clear()
+                for thread in device_threads.values():
+                    if thread.is_alive():
+                        thread.join(timeout=1.0)
 
         def run_capture(source_name: str, device: int | str | None, source_rate: int, q: InputBlockBuffer) -> None:
             # A capture thread that dies silently leaves recording waiting forever on an empty queue.
             try:
                 open_capture_stream(source_name, device, source_rate, q)
             except Exception as exc:
-                failed_sources[source_name] = str(exc)
+                if not q.closed.is_set():
+                    q.close()
                 self._emit("error", {"message": f"{source_name} capture failed: {exc}"})
-                q.close()
 
         for source_name, source_device in specs:
             try:
@@ -1278,31 +1274,34 @@ class MeetingTranscriberEngine:
                 thread.start()
                 capture_threads.append(thread)
             except Exception as exc:
-                failed_sources[source_name] = str(exc)
-                active_sources.discard(source_name)
+                source_queues.pop(source_name, None)
                 self._emit("error", {"message": f"{source_name} could not be started: {exc}"})
 
-        if not active_sources:
-            self._emit("error", {"message": "No active capture sources started."})
-            self._raw_chunk_queue.put(None)
-            return
-
-        if not update_mixed_mode():
-            self._raw_chunk_queue.put(None)
-            return
-
         try:
+            if not source_queues and capture_mode != CAPTURE_MODE_MIXED:
+                self._emit("error", {"message": "No active capture sources started."})
+            if not update_active_sources():
+                return
+
+            # A started thread can still fail while opening its stream. Keep peer audio in the
+            # bounded input queues until the selected streams have opened or fallback is approved.
+            while capture_mode == CAPTURE_MODE_MIXED and not all(
+                source_queues[name].ready.is_set() for name in active_sources
+            ):
+                if self._stop_event.wait(0.02) or not update_active_sources():
+                    return
+
             while not self._stop_event.is_set():
-                for source_name in list(active_sources):
+                for source_name in active_sources:
                     source_queue = source_queues[source_name]
-                    while True:
+                    # A busy input must not keep us draining its queue after its peer has closed.
+                    while not self._stop_event.is_set() and all(source_available(name) for name in active_sources):
                         try:
                             block = source_queue.pop(timeout=0.02)
                         except queue.Empty:
                             break
                         if block is None:
-                            done_sources[source_name] = "stream closed"
-                            active_sources.discard(source_name)
+                            del source_queues[source_name]
                             break
 
                         samples = np.asarray(block, dtype=np.float32).reshape(-1)
@@ -1319,7 +1318,7 @@ class MeetingTranscriberEngine:
                             ]
                         )
 
-                if not update_mixed_mode():
+                if not update_active_sources():
                     break
 
                 if capture_mode == CAPTURE_MODE_MIXED and len(active_sources) >= 2:
@@ -1344,11 +1343,9 @@ class MeetingTranscriberEngine:
         except Exception as exc:  # pragma: no cover - environment-dependent
             self._emit("error", {"message": f"Recording failed: {exc}"})
         finally:
+            self._stop_event.set()
             for thread in capture_threads:
                 thread.join(timeout=0.5)
-            if not self._stop_event.is_set() and active_sources and not update_mixed_mode():
-                if not any(buf.size for buf in source_buffers.values()):
-                    self._emit("error", {"message": "Mixed capture stopped because a stream ended."})
             self._raw_chunk_queue.put(None)
 
 

@@ -50,6 +50,8 @@ Transcript lines look like this:
 - **System audio (loopback)**: what the laptop plays, for example the other people in a Teams call. This needs a WASAPI output device. With **Output** set to **All outputs**, the default, it records every playback device at once (headset, earphones and speakers), so it hears the meeting whichever device the meeting app uses. A headset plugged in or switched on mid-meeting is picked up within about 2 seconds. To record only one device, choose it under **Output**.
 - **Mixed**: microphone and system audio together.
 
+Mixed capture stops if either source fails unless you enable **Allow mixed fallback to single source**. In `config.json`, use a JSON boolean for `allow_mixed_fallback`. Only `true` enables fallback.
+
 The selector distinguishes outputs with identical names by their Windows endpoint IDs. If your saved output is unavailable or was saved as a numeric index by an older version, select it again before recording. Pausing discards pending system audio and resuming starts fresh capture on the same endpoints.
 
 ### Advanced settings
@@ -177,7 +179,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `738a0d46d96fed802e87f3bcf66f2dbb4fac850c2059519ebef777d559a8240d`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `21e183280b7bd3686a06107c6eaee1a50953717644a4ed9d49e9c6faf0aa1cb3`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 

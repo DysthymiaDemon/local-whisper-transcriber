@@ -125,9 +125,14 @@ def load_portable_config_safely(root: Path | None = None) -> tuple[EngineConfig,
     try:
         config = load_portable_config(app_root)
         _check_config_types(config)
+        if not isinstance(config.allow_mixed_fallback, bool):
+            # Keep the chosen model, devices and destination even if this flag was mistyped.
+            return replace(config, allow_mixed_fallback=False), (
+                "allow_mixed_fallback must be true or false. Mixed fallback is disabled."
+            )
         return config, None
     except Exception as exc:
-        return default_portable_config(app_root), f"{app_root / CONFIG_FILE_NAME} could not be used: {exc}"
+        return default_portable_config(app_root), f"{app_root / CONFIG_FILE_NAME} could not be used: {exc}. Using default settings."
 
 
 def _check_config_types(config: EngineConfig) -> None:

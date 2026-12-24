@@ -245,6 +245,20 @@ class PortableConfigTests(unittest.TestCase):
         self.assertEqual(typed_config.chunk_seconds, 15.0)
         self.assertIn("chunk_seconds", typed_problem)
 
+    def test_mixed_fallback_requires_an_explicit_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for value in (True, False, "false", "true", 1, 0, [], None):
+                with self.subTest(value=value):
+                    (root / "config.json").write_text(json.dumps({"allow_mixed_fallback": value, "input_device": 4}))
+                    config, warning = load_portable_config_safely(root)
+                    self.assertEqual(config.input_device, 4)
+                    self.assertIs(config.allow_mixed_fallback, value is True)
+                    if isinstance(value, bool):
+                        self.assertIsNone(warning)
+                    else:
+                        self.assertIn("allow_mixed_fallback", warning)
+
     def test_save_writes_complete_json_without_leftover_temp_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

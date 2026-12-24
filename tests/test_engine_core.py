@@ -854,6 +854,106 @@ class EngineConfigTests(unittest.TestCase):
     def test_loopback_discards_paused_and_in_flight_reads_from_delayed_outputs(self):
         self._check_delayed_outputs_across_pause(CAPTURE_MODE_LOOPBACK)
 
+    def test_mixed_capture_startup_failure_respects_fallback(self):
+        for stage in ("setup", "open"):
+            for missing in ("microphone", "loopback"):
+                for allow in (False, True):
+                    with self.subTest(stage=stage, missing=missing, allow=allow):
+                        self._check_mixed_source_loss(missing, allow, stage)
+
+    def test_mixed_capture_closed_queue_respects_fallback(self):
+        for missing in ("microphone", "loopback"):
+            for allow in (False, True):
+                with self.subTest(missing=missing, allow=allow):
+                    self._check_mixed_source_loss(missing, allow, "recording")
+
+    def _check_mixed_source_loss(self, missing, allow, stage):
+        import queue
+        import threading
+
+        engine = MeetingTranscriberEngine(EngineConfig(
+            capture_mode=CAPTURE_MODE_MIXED, allow_mixed_fallback=allow, chunk_seconds=1, overlap_seconds=0,
+        ))
+        events = []
+        engine.on_event(lambda kind, payload: events.append((kind, payload)))
+        survivor = "loopback" if missing == "microphone" else "microphone"
+        queues = {name: InputBlockBuffer() for name in ("microphone", "loopback")}
+        samples = self._tone(16000)[:, 0]
+        if stage == "setup":
+            del queues[missing]
+        queues[survivor].push_from_callback(samples)
+        if stage == "recording":
+            queues[missing].push_from_callback(samples)
+
+        def rate(name):
+            if stage == "setup" and name == missing:
+                raise OSError("device unavailable")
+            return 16000
+
+        # Keep the real capture threads running, with test data supplied through their queues.
+        threads = {}
+        opening = threading.Event()
+        release = threading.Event()
+
+        def open_device(name):
+            threads[name] = threading.current_thread()
+            if stage == "open" and name == missing:
+                opening.set()
+                release.wait(3)
+                raise OSError("stream failed to open")
+
+        def open_mic(**kwargs):
+            open_device("microphone")
+            return nullcontext()
+
+        def speakers():
+            open_device("loopback")
+            return []
+
+        with patch.dict(sys.modules, {
+            "sounddevice": SimpleNamespace(InputStream=open_mic),
+            "soundcard": SimpleNamespace(all_speakers=speakers),
+        }), patch("transcriber_engine.os", SimpleNamespace(name="nt")), patch(
+            "transcriber_engine.com_initialized", nullcontext
+        ), patch("transcriber_engine.default_wasapi_output_device", return_value=11), patch(
+            "transcriber_engine.preferred_input_sample_rate", side_effect=lambda *_: rate("microphone")
+        ), patch("transcriber_engine.preferred_output_sample_rate", side_effect=lambda *_: rate("loopback")), patch(
+            "transcriber_engine.InputBlockBuffer", side_effect=queues.values()
+        ):
+            recorder = threading.Thread(target=engine._recording_loop, daemon=True)
+            recorder.start()
+            try:
+                if stage == "open":
+                    self.assertTrue(opening.wait(3))
+                    # The peer has a full chunk queued but this input has not opened yet.
+                    with self.assertRaises(queue.Empty):
+                        engine._raw_chunk_queue.get(timeout=0.1)
+                    release.set()
+                elif stage == "recording":
+                    self.assertIsInstance(engine._raw_chunk_queue.get(timeout=3), AudioChunk)
+                    queues[missing].close()
+                    queues[survivor].push_from_callback(samples)
+                next_chunk = engine._raw_chunk_queue.get(timeout=3)
+                if allow:
+                    self.assertIsInstance(next_chunk, AudioChunk)
+                    self.assertFalse(engine._stop_event.is_set())
+                    label = "system audio" if survivor == "loopback" else "microphone"
+                    logs = [msg for msg in self._messages(events, "log") if "Mixed fallback" in msg]
+                    self.assertEqual(len(logs), 1)
+                    self.assertIn(f"{label} only", logs[0])
+                else:
+                    self.assertIsNone(next_chunk)
+                    self.assertTrue(engine._stop_event.is_set())
+                    self.assertTrue(any("fallback is disabled" in msg for msg in self._messages(events, "error")))
+                    self.assertEqual(len(self._messages(events, "fatal")), 1)
+            finally:
+                release.set()
+                engine._stop_event.set()
+                recorder.join(timeout=3)
+            self.assertFalse(recorder.is_alive())
+            self.assertCountEqual(threads, queues)
+            self.assertFalse(any(thread.is_alive() for thread in threads.values()))
+
     def test_mixed_capture_discards_paused_and_in_flight_system_audio(self):
         self._check_delayed_outputs_across_pause(CAPTURE_MODE_MIXED)
 
