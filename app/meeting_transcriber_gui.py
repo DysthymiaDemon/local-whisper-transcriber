@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import deployment_policy
+import win_transcript
 from file_transcriber import FileTranscriptionWorker
 from model_integrity import ModelIntegrityError, selected_model_repo
 
@@ -758,25 +759,41 @@ class MainWindow(QMainWindow):
         except (OSError, ModelIntegrityError, deployment_policy.PolicyError) as exc:
             QMessageBox.critical(self, "Cannot start transcription", str(exc))
             return False
+        # On Windows ask once, after capturing the exact file to be replaced.
+        options = QFileDialog.Option.DontConfirmOverwrite if sys.platform == "win32" else QFileDialog.Option(0)
         output, _ = QFileDialog.getSaveFileName(
-            self, "Save transcript", str(suggestion), "Text files (*.txt)"
+            self, "Save transcript", str(suggestion), "Text files (*.txt)", options=options
         )
         if not output:
             return False
+        replacement = None
         try:
             deployment_policy.check_transcript_path(Path(output), new=True)
-        except deployment_policy.PolicyError as exc:
+            if Path(source).resolve() == Path(output).resolve():
+                QMessageBox.critical(self, "Invalid output", "Output must differ from the source recording.")
+                return False
+            if sys.platform == "win32" and not deployment_policy.current().private_transcripts:
+                replacement = win_transcript.replacement_candidate(Path(output))
+        except (OSError, deployment_policy.PolicyError) as exc:
             QMessageBox.critical(self, "Invalid output", str(exc))
             return False
-        if Path(source).resolve() == Path(output).resolve():
-            QMessageBox.critical(self, "Invalid output", "Output must differ from the source recording.")
-            return False
+        if replacement is not None:
+            buttons = QMessageBox.StandardButton
+            answer = QMessageBox.question(
+                self, "Replace transcript?",
+                f"Replace {output} and keep its current access permissions?\n"
+                "Anyone with read access will be able to read this meeting.",
+                buttons.Yes | buttons.No, buttons.No,
+            )
+            if answer != buttons.Yes:
+                return False
         self._start_model()
         self.transcript_text.clear()
         self.file_progress_label.setText("Preparing recording")
         self.file_worker = FileTranscriptionWorker(
             self._read_config(), source, output,
             lambda event, payload: self.bridge.event.emit(event, payload),
+            replacement=replacement,
         )
         self._set_running(True)
         self.pause_button.setEnabled(False)

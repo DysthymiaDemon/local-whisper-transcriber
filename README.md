@@ -31,7 +31,7 @@ The home screen has three buttons:
 - **Transcribe Existing Meeting** asks for a recording (`.mp4`, `.m4a`, `.mp3`, `.wav`, `.webm`, `.mkv`, `.mov`, `.aac` or `.wma`) and where to save the text. The recording is decoded locally and never changed. **Stop** saves what has been transcribed so far.
 - **Close This App** closes Meeting Scribe. If a transcription is running, it finishes safely first.
 
-Live meetings get a timestamped transcript. When a suggested name is taken, the app adds a number for both live and saved meetings.
+Live meetings get a timestamped transcript. When a suggested name is taken, the app adds a number for both live and saved meetings. On Windows, confirm replacement only if you want to keep the existing access permissions. Choose a new name for a private meeting.
 
 ```text
 OfflineMeetingTranscriber\transcripts\meeting_transcript_2026-10-12_093015.txt
@@ -179,7 +179,7 @@ For AMD, setup verifies the NuGet package SHA-256 before extracting only the fiv
 
 The launcher's checksum changes with every release:
 
-`Open Offline Meeting Transcriber.pyw` SHA-256: `a0aa471d35ccdd5e13d5bbe76275f0a12916a5a2d4982c5c85bfb0cde7d44ba9`
+`Open Offline Meeting Transcriber.pyw` SHA-256: `860b4cf363ccc375646330733895930bbb35bb9be8ad81f0e3ef1193a58ea7c6`
 
 To check a copy, run this in a terminal in its folder, and compare the result with the line above as published in this repository:
 
@@ -223,7 +223,7 @@ These controls apply inside the app. Deploy the launcher and runtime from truste
 
 Python packages go to `%LOCALAPPDATA%\OfflineMeetingTranscriberRuntimeV2\site-packages` when the installation is inside OneDrive. Otherwise they go to `OfflineMeetingTranscriber\.runtime\site-packages`. Nothing is installed into the global Python.
 
-On Windows, new transcripts are private to your account. Saving over an existing transcript preserves its access permissions. If the file is locked or the destination cannot enforce those permissions, look in the app log for the recovery path under `%LOCALAPPDATA%\MeetingScribe-Recovery-…\`. Move the recovery file to an approved location after saving.
+On Windows, new transcripts are private to your account. When you confirm a replacement, the app keeps the existing access entries and protects them from new folder permissions. If the name is taken, the file is locked or replaced, or its permissions change, look in the app log for the recovery path under `%LOCALAPPDATA%\MeetingScribe-Recovery-…\`. Move the recovery file to an approved location after saving.
 
 When something fails, check `error_log.txt`. It records the error and the file paths involved, but never transcript text.
 

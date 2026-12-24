@@ -33,7 +33,7 @@ from model_integrity import (
     selected_model_repo,
     verify_managed_model,
 )
-from win_transcript import TranscriptBackupError
+from win_transcript import TranscriptBackupError, TranscriptTarget
 
 
 MIC_SILENCE_RMS_THRESHOLD = 0.0001
@@ -754,10 +754,13 @@ class OpenVinoWhisperModel:
 
 
 class AtomicTranscriptWriter:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, replacement: TranscriptTarget | None = None):
         self.path = Path(path)
+        # None is create-only, even if the name is taken before our first save.
+        self._expected = replacement
         self._lock = threading.RLock()
         self.backup_error: str | None = None
+        self._published = False
 
     def refresh(self, rows: list[TranscriptRow]) -> None:
         with self._lock:
@@ -765,7 +768,9 @@ class AtomicTranscriptWriter:
                 # Never recreate a displaced target with a different access list.
                 raise OSError(self.backup_error)
             try:
+                deployment_policy.check_transcript_path(self.path, new=not self._published)
                 self._write_atomic(self.path, rows)
+                self._published = True
             except TranscriptBackupError as exc:
                 self.backup_error = str(exc)
                 raise
@@ -805,18 +810,24 @@ class AtomicTranscriptWriter:
             handle.write(f"[{format_timestamp(row.start)}] {row.text}\n")
 
     def _write_atomic(self, target: Path, rows: list[TranscriptRow]) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        private = deployment_policy.current().private_transcripts
+        target.parent.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
         if os.name == "nt":
-            from win_transcript import private_temp, publish
+            from win_transcript import publish
 
-            fd, tmp_name = private_temp(target.parent)
-        else:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-            publish = os.replace
+            # Recovery and the first policy-controlled save are always create-only.
+            primary = target == self.path
+            expected = self._expected if primary and (self._published or not private) else None
+            saved = publish(target, expected, lambda handle: self._write_rows(handle, rows))
+            if primary:
+                self._expected = saved
+            return
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 self._write_rows(handle, rows)
-            publish(tmp_name, target)
+            os.replace(tmp_name, target)
         except BaseException as exc:
             try:
                 Path(tmp_name).unlink(missing_ok=True)

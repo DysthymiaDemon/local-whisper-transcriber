@@ -262,6 +262,27 @@ class FileGuiTests(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual([call.args[2] for call in error.call_args_list], ["Access denied"] * 2)
 
+    def test_windows_replacement_requires_confirmation_of_captured_file(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target = root / "meeting.txt"
+        target.write_text("original")
+        buttons = gui.QMessageBox.StandardButton
+        approved = object()
+        with (
+            patch.object(gui.sys, "platform", "win32"),
+            patch.object(gui.QFileDialog, "getOpenFileName", return_value=(str(root / "meeting.wav"), "")),
+            patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(target), "")),
+            patch.object(gui.win_transcript, "replacement_candidate", side_effect=[object(), approved]) as capture,
+            patch.object(gui.QMessageBox, "question", side_effect=[buttons.No, buttons.Yes]) as confirm,
+            patch.object(gui, "FileTranscriptionWorker") as worker,
+        ):
+            self.assertFalse(self.window._start_file_transcription())
+            worker.assert_not_called()
+            self.assertEqual(confirm.call_args.args[-1], buttons.No)
+            self.assertTrue(self.window._start_file_transcription())
+            self.assertEqual(capture.call_count, 2)
+            self.assertIs(worker.call_args.kwargs["replacement"], approved)
+
     def test_stop_failure_still_leaves_stopping_state(self):
         engine = MagicMock()
         engine.stop.side_effect = RuntimeError("device vanished")

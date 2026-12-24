@@ -3,14 +3,17 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
+import deployment_policy
 import win_transcript
-from transcriber_engine import AtomicTranscriptWriter, TranscriptStore
+from file_transcriber import FileTranscriptionWorker
+from transcriber_engine import AtomicTranscriptWriter, EngineConfig, MeetingTranscriberEngine, TranscriptStore
 
 
 class WindowsTranscriptTests(unittest.TestCase):
@@ -47,109 +50,283 @@ class WindowsTranscriptTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(), "original")
 
     @contextmanager
-    def windows_writer(self, replace, error_code=0):
-        kernel = Mock()
-        kernel.ReplaceFileW.side_effect = replace
+    def windows_writer(self):
         local = self.root / "local"
         local.mkdir(exist_ok=True)
-        with (
-            patch.object(ctypes, "WinDLL", create=True, return_value=kernel),
-            patch.object(ctypes, "get_last_error", create=True, return_value=error_code),
-            patch.object(ctypes, "WinError", create=True, return_value=OSError(f"WinError {error_code}")),
-            patch("transcriber_engine.os", wraps=os) as windows,
-            patch("win_storage.private_runtime_root", return_value=local),
-            patch("win_transcript.private_temp", side_effect=lambda folder: tempfile.mkstemp(dir=folder)),
-        ):
-            windows.name = "nt"
-            yield kernel.ReplaceFileW
+        with ExitStack() as stack:
+            stack.enter_context(patch("win_storage.private_runtime_root", return_value=local))
+            if os.name != "nt":
+                # Model exclusive handles and Windows no-clobber renames on POSIX.
+                paths = {}
 
-    @staticmethod
-    def replace_successfully(target, temporary, backup, *_):
-        os.replace(target, backup)
-        os.replace(temporary, target)
-        return 1
+                def private_temp(folder):
+                    fd, name = tempfile.mkstemp(dir=folder, suffix=".tmp")
+                    paths[fd] = Path(name)
+                    return fd, name
+
+                @contextmanager
+                def open_target(path):
+                    with path.open("rb") as file:
+                        paths[file.fileno()] = path
+                        yield file.fileno()
+
+                def snapshot(fd):
+                    info = os.fstat(fd)
+                    return win_transcript.TranscriptTarget((info.st_dev, info.st_ino), b"user", b"private", True)
+
+                def rename(fd, path):
+                    os.link(paths[fd], path)
+                    paths[fd].unlink()
+                    paths[fd] = path
+
+                stack.enter_context(patch("transcriber_engine.os", wraps=os)).name = "nt"
+                stack.enter_context(patch("win_transcript.private_temp", private_temp))
+                stack.enter_context(patch("win_transcript._open_target", open_target))
+                stack.enter_context(patch("win_transcript._snapshot", snapshot))
+                stack.enter_context(patch("win_transcript._rename", rename))
+                stack.enter_context(patch("win_transcript._discard", lambda fd: paths[fd].unlink()))
+            yield
+
+    def approved_writer(self):
+        selected = win_transcript.replacement_candidate(self.target)
+        self.assertIsNotNone(selected)
+        return AtomicTranscriptWriter(str(self.target), replacement=selected)
+
+    def assert_recovered(self, saved):
+        self.assertTrue(saved.is_relative_to(self.root / "local"))
+        self.assertIn("test", saved.read_text(encoding="utf-8"))
+        self.assertFalse(list(self.target.parent.glob("*.tmp")))
+
+    def test_live_first_save_collision_keeps_other_meeting_and_reports_recovery(self):
+        self.target.unlink()
+        engine = MeetingTranscriberEngine(EngineConfig(output_file=str(self.target)))
+        engine.store.add_transcript(0, 0, 1, "test")
+        errors = []
+        engine.on_event(lambda event, data: errors.append(data["message"]) if event == "error" else None)
+        self.target.write_text("other meeting")
+        with self.windows_writer():
+            saved = engine._save_transcript_snapshot(final=True)
+        self.assertEqual(self.target.read_text(), "other meeting")
+        self.assert_recovered(saved)
+        self.assertIn(str(saved), errors[-1])
+
+    def test_saved_first_save_collision_before_worker_runs_recovers_privately(self):
+        self.target.unlink()
+        events = []
+        worker = FileTranscriptionWorker(
+            EngineConfig(), str(self.root / "recording.wav"), str(self.target),
+            lambda event, data: events.append((event, data)),
+        )
+        self.target.write_text("other meeting")
+        with (
+            self.windows_writer(),
+            patch.object(EngineConfig, "validate", return_value=[]),
+            patch("file_transcriber.DecodedAudio"),
+            patch("file_transcriber.load_whisper_model"),
+            patch("file_transcriber.pcm_windows", return_value=[]),
+        ):
+            worker.store.add_transcript(0, 0, 1, "test")
+            worker.run()
+        self.assertEqual(self.target.read_text(), "other meeting")
+        self.assertEqual(events[-1][1]["outcome"], "failed")
+        path = events[-1][1]["output_path"]
+        self.assert_recovered(Path(path))
+        self.assertTrue(any(path in data["message"] for event, data in events if event == "error"))
 
     def test_replacement_preserves_acl_flags_and_removes_backup(self):
-        with self.windows_writer(self.replace_successfully) as replace:
-            self.writer.refresh(self.rows)
-        replace.assert_called_once()
-        target, temporary, backup, flags, exclude, reserved = replace.call_args.args
-        self.assertEqual((target, flags, exclude, reserved), (str(self.target), 0, None, None))
-        self.assertEqual(Path(backup).parent, self.target.parent)
-        self.assertRegex(Path(backup).name, r"^\.[0-9a-f]{32}\.bak$")
-        self.assertNotEqual(temporary, backup)
+        with self.windows_writer():
+            writer = self.approved_writer()
+            before = win_transcript.replacement_candidate(self.target)
+            writer.refresh(self.rows)
+            writer.refresh(self.rows)
+            after = win_transcript.replacement_candidate(self.target)
+        self.assertEqual(after.dacl, before.dacl)
+        self.assertTrue(after.protected)
         self.assertIn("test", self.target.read_text())
         self.assertEqual(list(self.target.parent.iterdir()), [self.target])
 
-    def test_failed_replacement_preserves_original_and_recovers_outside_share(self):
-        for error_code in (5, 1175, 1176, 1177):
-            def fail(target, temporary, backup, *_):
-                if error_code == 1177:
-                    os.replace(target, backup)
-                elif error_code == 1176 and backup is None:
-                    os.unlink(target)  # Documented behavior without a backup path.
-                return 0
+    def test_changed_identity_before_approved_save_or_between_snapshots(self):
+        for published in (False, True):
+            with self.subTest(published=published), self.windows_writer():
+                writer = self.approved_writer()
+                if published:
+                    writer.refresh(self.rows)
+                self.target.rename(self.root / f"previous-{published}")
+                self.target.write_text("another file")
+                self.assert_recovered(writer.refresh_with_recovery(self.rows))
+                self.assertEqual(self.target.read_text(), "another file")
 
-            with self.subTest(error_code=error_code), self.windows_writer(fail, error_code) as replace:
-                saved = self.writer.refresh_with_recovery(self.rows)
-                replace.assert_called_once()
+    def test_changed_dacl_or_missing_identity_never_becomes_the_new_baseline(self):
+        self.target.unlink()
+        with self.windows_writer():
+            self.writer.refresh([])
+            prior = win_transcript.replacement_candidate(self.target)
+            snapshot = win_transcript._snapshot
+
+            def changed(fd):
+                actual = snapshot(fd)
+                if actual.identity == prior.identity:
+                    return replace(actual, dacl=b"unexpected")
+                return actual
+
+            with patch("win_transcript._snapshot", side_effect=changed):
+                self.assert_recovered(self.writer.refresh_with_recovery(self.rows))
+                self.assertEqual(self.target.read_text(), "")
+            self.target.unlink()
+            self.assert_recovered(self.writer.refresh_with_recovery(self.rows))
+            self.assertFalse(self.target.exists())
+
+    def test_shared_dacl_is_copied_from_approval_and_checked_on_the_new_handle(self):
+        expected = win_transcript.TranscriptTarget((1, 5), b"user", b"approved", True)
+        saved = replace(expected, identity=(1, 6))
+        api = Mock()
+        api.SetSecurityInfo.return_value = 0
+        with (
+            patch.object(ctypes, "WinDLL", create=True, return_value=api),
+            patch("win_transcript._handle", return_value=123),
+            patch("win_transcript._snapshot", side_effect=[saved, replace(saved, dacl=b"other")]),
+        ):
+            self.assertEqual(win_transcript._preserve_access(7, expected), saved)
+            handle, kind, flags, _, _, acl, _ = api.SetSecurityInfo.call_args.args
+            self.assertEqual((handle, kind, flags, acl.value), (123, 1, 0x80000004, expected.dacl))
+            with self.assertRaises(PermissionError):
+                win_transcript._preserve_access(7, expected)
+
+    def test_owner_or_encryption_mismatch_stops_before_displacement(self):
+        expected = win_transcript.TranscriptTarget((1, 5), b"user", b"private", True)
+        for incompatible in (replace(expected, owner=b"other"), replace(expected, encrypted=True)):
+            with (
+                self.subTest(incompatible=incompatible),
+                self.windows_writer(),
+                patch("win_transcript._snapshot", return_value=expected),
+                patch("win_transcript._open_target") as opened,
+            ):
+                writer = AtomicTranscriptWriter(str(self.target), replacement=incompatible)
+                with self.assertRaises(PermissionError):
+                    writer.refresh(self.rows)
+                opened.assert_not_called()
                 self.assertEqual(self.target.read_text(), "original")
-                self.assertEqual(list(self.target.parent.iterdir()), [self.target])
-                self.assertTrue(saved.is_relative_to(self.root / "local"))
-                self.assertIn("test", saved.read_text())
+                self.assertFalse(list(self.target.parent.glob("*.tmp")))
+
+    def test_failed_replacement_discards_open_temp_and_restores_original(self):
+        with self.windows_writer():
+            rename, discard = win_transcript._rename, win_transcript._discard
+            pending = []
+
+            def fail_once(fd, path):
+                if path == self.target and not pending:
+                    pending.append(fd)
+                    raise PermissionError
+                rename(fd, path)
+
+            def check_discard(fd):
+                self.assertEqual(pending, [fd])
+                os.fstat(fd)  # The pending file must still be open exclusively.
+                discard(fd)
+
+            with (
+                patch("win_transcript._rename", side_effect=fail_once),
+                patch("win_transcript._discard", side_effect=check_discard) as cleanup,
+            ):
+                self.assert_recovered(self.approved_writer().refresh_with_recovery(self.rows))
+                cleanup.assert_called_once()
+        self.assertEqual(self.target.read_text(), "original")
+        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
 
     def test_restore_does_not_overwrite_a_concurrent_save_and_reports_backup(self):
-        def fail(target, temporary, backup, *_):
-            os.replace(target, backup)
-            Path(target).write_text("concurrent save")
-            return 0
+        with self.windows_writer():
+            writer = self.approved_writer()
+            rename = win_transcript._rename
 
-        with self.windows_writer(fail, 1177) as replace:
-            with patch("win_transcript.os", wraps=os) as windows:
-                windows.rename.side_effect = FileExistsError
+            def intervene(fd, path):
+                rename(fd, path)
+                if path.suffix == ".bak":
+                    self.target.write_text("concurrent save")
+
+            with patch("win_transcript._rename", side_effect=intervene):
                 with self.assertRaises(win_transcript.TranscriptBackupError) as raised:
-                    self.writer.refresh(self.rows)
-            saved = self.writer.refresh_with_recovery(self.rows)
-            replace.assert_called_once()
-            self.assertTrue(saved.is_relative_to(self.root / "local"))
-            self.assertIn("test", saved.read_text())
-        backup = Path(replace.call_args.args[2])
-        windows.rename.assert_called_once_with(backup, self.target)
+                    writer.refresh(self.rows)
+            self.assert_recovered(writer.refresh_with_recovery(self.rows))
+        backup, = self.target.parent.glob("*.bak")
         self.assertIn(str(backup), str(raised.exception))
         self.assertEqual(self.target.read_text(), "concurrent save")
         self.assertEqual(backup.read_text(), "original")
 
     def test_backup_cleanup_failure_reports_path_and_keeps_new_transcript(self):
-        unlink = Path.unlink
-
-        def remove_unless_backup(path, **kwargs):
-            if path.suffix == ".bak":
-                raise PermissionError("locked")
-            unlink(path, **kwargs)
-
-        with (
-            self.windows_writer(self.replace_successfully) as replace,
-            patch.object(Path, "unlink", remove_unless_backup),
-        ):
+        with self.windows_writer(), patch("win_transcript._discard", side_effect=PermissionError("locked")):
+            writer = self.approved_writer()
             with self.assertRaises(win_transcript.TranscriptBackupError) as raised:
-                self.writer.refresh(self.rows)
-        backup = Path(replace.call_args.args[2])
-        self.assertEqual(str(raised.exception), self.writer.backup_error)
+                writer.refresh(self.rows)
+        backup, = self.target.parent.glob("*.bak")
+        self.assertEqual(str(raised.exception), writer.backup_error)
         self.assertIn(str(backup), str(raised.exception))
         self.assertEqual(backup.read_text(), "original")
         self.assertIn("test", self.target.read_text())
 
-    def test_new_target_created_during_publication_is_never_overwritten(self):
-        temporary = self.root / "pending"
-        temporary.write_text("test")
-        new_path = self.target.with_name("new.txt")
-        with patch("win_transcript.os.rename", side_effect=FileExistsError) as rename, patch.object(
-            ctypes, "WinDLL", create=True
-        ) as api:
-            with self.assertRaises(FileExistsError):
-                win_transcript.publish(str(temporary), new_path)
-        rename.assert_called_once_with(str(temporary), new_path)
-        api.assert_not_called()
+    def test_replacement_refuses_extra_streams_before_moving_the_original(self):
+        api = Mock()
+
+        def stream_info(handle, kind, buffer, size):
+            self.assertEqual(kind, 7)
+            name = "::$DATA".encode("utf-16-le")
+            header = (ctypes.c_uint32 * 2).from_buffer(buffer)
+            header[0], header[1] = offset, len(name)
+            ctypes.memmove(ctypes.addressof(buffer) + 24, name, len(name))
+            return True
+
+        api.GetFileInformationByHandleEx.side_effect = stream_info
+        with patch("win_transcript._handle", return_value=123):
+            offset = 0
+            win_transcript._check_streams(api, 7)
+            offset = 40
+            with self.assertRaisesRegex(PermissionError, "additional data streams"):
+                win_transcript._check_streams(api, 7)
+
+    def test_cleanup_failure_clears_pending_text_before_close(self):
+        with (
+            self.windows_writer(),
+            patch("win_transcript._rename", side_effect=FileExistsError),
+            patch("win_transcript._discard", side_effect=PermissionError),
+        ):
+            with self.assertRaises(win_transcript.TranscriptBackupError):
+                self.writer.refresh(self.rows)
+        pending, = self.target.parent.glob("*.tmp")
+        self.assertEqual(pending.read_bytes(), b"")
+        self.assertEqual(self.target.read_text(), "original")
+
+    def test_rename_uses_open_handle_and_never_overwrites(self):
+        kernel = Mock()
+        handle = ctypes.c_void_p(123)
+        with (
+            patch.object(ctypes, "WinDLL", create=True, return_value=kernel),
+            patch("win_transcript._handle", return_value=handle),
+        ):
+            win_transcript._rename(3, self.target)
+        actual, operation, buffer, size = kernel.SetFileInformationByHandle.call_args.args
+        self.assertEqual((actual, operation, size), (handle, 3, len(buffer)))
+        info = win_transcript._RenameInfo.from_buffer(buffer)
+        self.assertEqual(info.replace, 0)
+        start = win_transcript._RenameInfo.name.offset
+        self.assertEqual(buffer[start:start + info.length].decode("utf-16-le"), str(self.target))
+
+    def test_private_first_save_preserves_a_concurrent_file_and_recovers(self):
+        target = self.target.with_name("private.txt")
+        writer = AtomicTranscriptWriter(str(target))
+        with (
+            self.windows_writer(),
+            patch.object(deployment_policy, "current", return_value=deployment_policy.Policy(private_transcripts=True)),
+            patch.object(deployment_policy, "private_transcript_dir", return_value=target.parent),
+        ):
+            rename = win_transcript._rename
+
+            def intervene(fd, path):
+                if path == target:
+                    target.write_text("other meeting", encoding="utf-8")
+                rename(fd, path)
+
+            with patch("win_transcript._rename", side_effect=intervene):
+                self.assert_recovered(writer.refresh_with_recovery(self.rows))
+        self.assertEqual(target.read_text(encoding="utf-8"), "other meeting")
 
     @unittest.skipUnless(os.name == "nt", "Requires Windows ACLs and sharing modes")
     def test_windows_permissions_survive_publication_and_locked_file_recovery(self):
@@ -183,6 +360,7 @@ class WindowsTranscriptTests(unittest.TestCase):
             verify_private(file)
             AtomicTranscriptWriter._write_rows(file, rows)
 
+        self.writer = self.approved_writer()
         with patch.object(self.writer, "_write_rows", side_effect=write):
             self.writer.refresh(self.rows)
         self.assertEqual(list(self.target.parent.iterdir()), [self.target])

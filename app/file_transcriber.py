@@ -16,6 +16,7 @@ from transcriber_engine import (
     audio_chunk_has_activity, load_whisper_model, transcription_segment_is_usable,
 )
 from win_job import close_job, contain_process
+from win_transcript import TranscriptTarget
 
 # Whisper pads every window to 30 seconds, so saved recordings use near-full windows:
 # less encoder work per audio minute and more context for the model.
@@ -248,7 +249,9 @@ class DecodedAudio:
 
 
 class FileTranscriptionWorker:
-    def __init__(self, config: EngineConfig, input_path: str, output_path: str, callback: Callable):
+    def __init__(self, config: EngineConfig, input_path: str, output_path: str, callback: Callable,
+                 *, replacement: TranscriptTarget | None = None):
+        self.replacement = replacement
         self.config = replace(
             config, sample_rate=16000, capture_mode="mic", output_file=output_path,
             chunk_seconds=FILE_WINDOW_SECONDS, overlap_seconds=FILE_OVERLAP_SECONDS,
@@ -270,7 +273,7 @@ class FileTranscriptionWorker:
         self.cancelled.set()
 
     def run(self):
-        writer = AtomicTranscriptWriter(str(self.output_path))
+        writer = AtomicTranscriptWriter(str(self.output_path), replacement=self.replacement)
         outcome = "failed"
         saved_path = None
         try:
